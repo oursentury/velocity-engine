@@ -55,6 +55,7 @@
 //! tracing    = "0.1"
 //! ```
 
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hex;
@@ -66,9 +67,9 @@ use sha2::Sha256;
 use tracing::{debug, info, warn};
 
 use crate::executor::clientexec::{
-    ExecutorError, FillEvent, Order, OrderSide, OrderType, Symbol, now_ms,
+    ExecutorError, FillEvent, Order, OrderSide, OrderType, now_ms,
 };
-use crate::provider::providertypes::Side;
+use crate::provider::providertypes::{Price, Side, Symbol};
 
 /// HMAC-SHA256 type alias.
 type HmacSha256 = Hmac<Sha256>;
@@ -110,6 +111,8 @@ pub struct BybitClient {
     base_url: &'static str,
     /// Whether this client targets the testnet endpoint.
     testnet: bool,
+    /// Latest mid-price from the provider bus, used for simulated fills in demo mode.
+    reference_price: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl BybitClient {
@@ -144,6 +147,7 @@ impl BybitClient {
                 BYBIT_API_MAIN
             },
             testnet,
+            reference_price: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 
@@ -158,7 +162,22 @@ impl BybitClient {
             api_secret: String::new(),
             base_url: BYBIT_API_TESTNET,
             testnet: true,
+            reference_price: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    /// Update the reference price used for simulated fills in demo mode.
+    ///
+    /// Pass the live mid-price from the provider bus.
+    pub fn set_reference_price(&self, price: Price) {
+        let bits = price.to_bits();
+        self.reference_price
+            .store(bits, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn get_reference_price(&self) -> Price {
+        let bits = self.reference_price.load(std::sync::atomic::Ordering::Relaxed);
+        f64::from_bits(bits)
     }
 
     /// Returns `true` if API credentials are present.
@@ -424,30 +443,40 @@ impl BybitClient {
         Ok(positions)
     }
 
-    /// Fetch USDT available balance from `/v5/account/wallet-balance`.
+    /// Fetch USDT balance from `/v5/account/wallet-balance`.
     ///
-    /// ## Signing (GET)
-    ///
-    /// ```text
-    /// query_string = "accountType=UNIFIED"   (only business params, sorted)
-    /// sign_payload = timestamp + api_key + recv_window + query_string
-    /// ```
-    ///
-    /// Authentication goes only in X-BAPI-* headers.
+    /// Tries `accountType=UNIFIED` first, falls back to `SPOT`.
+    /// Uses `equity` as the primary field (total account value), then
+    /// `availableToWithdraw`.  Demo accounts may have zero
+    /// `availableToWithdraw` while `equity` is non-zero.
     pub async fn get_balance(&self) -> Result<f64, ExecutorError> {
         if !self.has_credentials() {
             return Ok(0.0);
         }
 
-        // Query params: only accountType.  No auth fields in the URL.
-        let query_string = Self::build_query_string(vec![("accountType", "UNIFIED")]);
+        if let Ok(balance) = self.fetch_balance_for_account_type("UNIFIED").await {
+            return Ok(balance);
+        }
+        if let Ok(balance) = self.fetch_balance_for_account_type("SPOT").await {
+            return Ok(balance);
+        }
+        warn!("[bybit] balance fetch failed for UNIFIED and SPOT — returning 0.0");
+        Ok(0.0)
+    }
 
-        // Sign: timestamp + api_key + recv_window + query_string
+    async fn fetch_balance_for_account_type(
+        &self,
+        account_type: &str,
+    ) -> Result<f64, ExecutorError> {
+        let query_string = Self::build_query_string(vec![("accountType", account_type)]);
         let (ts, signature) = self.make_signature(&query_string);
 
-        let url = format!("{}/v5/account/wallet-balance?{query_string}", self.base_url);
+        let url = format!(
+            "{}/v5/account/wallet-balance?{query_string}",
+            self.base_url
+        );
 
-        debug!("[bybit] GET {url} | ts={ts}");
+        debug!("[bybit] GET {url} | accountType={account_type}");
 
         let resp = self
             .http
@@ -468,15 +497,44 @@ impl BybitClient {
         let ret_code = json.get("retCode").and_then(|v| v.as_i64()).unwrap_or(-1);
 
         if ret_code != 0 {
+            let msg = json
+                .get("retMsg")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            debug!(
+                "[bybit] wallet-balance accountType={account_type} retCode={ret_code} msg={msg}"
+            );
             return Err(ExecutorError::ExchangeError(format!(
-                "Bybit balance error: {}",
-                json.get("retMsg").and_then(|v| v.as_str()).unwrap_or("?")
+                "Bybit balance error (accountType={account_type}): {msg}"
             )));
         }
 
-        // Traverse: result → list[0] → coin[0] → availableToWithdraw
-        let usdt = json
-            .get("result")
+        let usdt = Self::extract_usdt_balance(&json);
+
+        info!(
+            "[bybit] wallet balance | accountType={account_type} usdt_balance={usdt:.4}"
+        );
+
+        Ok(usdt)
+    }
+
+    fn extract_usdt_balance(json: &Value) -> f64 {
+        fn parse_coin(json: &Value) -> Option<f64> {
+            let equity = json
+                .get("equity")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<f64>().ok());
+
+            if equity.is_some() {
+                return equity;
+            }
+
+            json.get("availableToWithdraw")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<f64>().ok())
+        }
+
+        json.get("result")
             .and_then(|v| v.get("list"))
             .and_then(|v| v.as_array())
             .and_then(|arr| arr.first())
@@ -486,12 +544,8 @@ impl BybitClient {
                 arr.iter()
                     .find(|c| c.get("coin").and_then(|v| v.as_str()) == Some("USDT"))
             })
-            .and_then(|v| v.get("availableToWithdraw"))
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(0.0);
-
-        Ok(usdt)
+            .and_then(|c| parse_coin(c))
+            .unwrap_or(0.0)
     }
 
     // ── Simulated fill (demo / signal-only mode) ─────────────────
@@ -516,11 +570,18 @@ impl BybitClient {
             order.qty
         );
 
-        // Reference fill price — intentionally naive until the live mid-price
-        // is wired in from the provider bus.
-        let ref_price = match order.side {
-            OrderSide::Buy => 65_000.0 + order.qty * 0.1,
-            OrderSide::Sell => 64_999.9 - order.qty * 0.1,
+        // Reference fill price — uses live mid-price if available,
+        // otherwise falls back to a placeholder.
+        let ref_price = {
+            let mid = self.get_reference_price();
+            if mid > 0.0 {
+                mid
+            } else {
+                warn!(
+                    "[bybit] no reference price set — using placeholder for simulated fill"
+                );
+                80.0 // SOLUSDT placeholder
+            }
         };
 
         // Simulated taker fee: 0.055% (Bybit default for USDT perpetuals).
@@ -635,6 +696,7 @@ mod tests {
             api_secret: "testsecret".to_string(),
             base_url: BYBIT_API_TESTNET,
             testnet: true,
+            reference_price: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0.0_f64.to_bits())),
         };
 
         let sig = client.sign("any_payload");

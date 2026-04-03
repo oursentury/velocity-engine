@@ -139,6 +139,9 @@ pub struct EmitterConfig {
     /// Our side mid-book must be this many times larger than opposing side.  Default: 1.2.
     pub wall_imbalance_multiplier: f64,
 
+    /// Stop loss as a fraction of entry price.  E.g. 0.02 = exit if price moves 2% against position.
+    pub stop_loss_pct: f64,
+
     /// Symbol this emitter is configured for.
     pub symbol: Symbol,
 
@@ -161,6 +164,7 @@ impl Default for EmitterConfig {
             min_hold_secs: DEFAULT_MIN_HOLD_SECS,
             thin_notional: DEFAULT_THIN_NOTIONAL,
             wall_imbalance_multiplier: DEFAULT_WALL_IMBALANCE_MULTIPLIER,
+            stop_loss_pct: 0.02,
             symbol: Symbol::from("SOLUSDT"),
             exchange: crate::provider::providertypes::Exchange::Bybit,
         }
@@ -463,6 +467,23 @@ impl SignalEmitter {
             return None;
         }
 
+        let stop_loss_triggered = {
+            let mid = book.mid_price?;
+            let sl_distance = position.entry_price * self.config.stop_loss_pct;
+            let sl_price = match position.side {
+                Side::Buy => position.entry_price - sl_distance,
+                Side::Sell => position.entry_price + sl_distance,
+            };
+            match position.side {
+                Side::Buy => mid <= sl_price,
+                Side::Sell => mid >= sl_price,
+            }
+        };
+
+        if stop_loss_triggered {
+            return self.emit_exit(state, ExitReason::StopLoss);
+        }
+
         let (our_mid_notional, opposing_mid_notional) = match position.side {
             Side::Buy => (book.mid_bid_notional, book.mid_ask_notional),
             Side::Sell => (book.mid_ask_notional, book.mid_bid_notional),
@@ -498,7 +519,7 @@ impl SignalEmitter {
         None
     }
 
-    fn emit_exit(&mut self, state: &ParsedState, reason: ExitReason) -> Option<StrategySignal> {
+    fn emit_exit(&mut self, _state: &ParsedState, reason: ExitReason) -> Option<StrategySignal> {
         let position = self.position.clone()?;
 
         self.state = EmitterState::SignalPending;
@@ -561,7 +582,7 @@ impl SignalEmitter {
 
     fn compute_stop_loss(&self, entry_price: Option<Price>, side: Side) -> Option<Price> {
         let ep = entry_price?;
-        let sl_distance = ep * 0.005;
+        let sl_distance = ep * self.config.stop_loss_pct;
         match side {
             Side::Buy => Some(ep - sl_distance),
             Side::Sell => Some(ep + sl_distance),

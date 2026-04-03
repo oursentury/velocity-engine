@@ -53,7 +53,7 @@ use std::sync::Arc;
 
 use tokio::signal::ctrl_c;
 use tokio::sync::{Mutex, broadcast};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::engine::emitter::{
     DEFAULT_PRIMARY_WINDOW_SECS, DEFAULT_EXIT_WINDOW_SECS, DEFAULT_THIN_NOTIONAL,
@@ -131,6 +131,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let provider = initialize(vec![feed_config], Path::new(&log_dir)).await;
 
+    // ── Executor config (read early so we can use risk params in emitter) ──
+    let exec_config = ExecutorConfig::from_env();
+
     // ── Engine setup ──────────────────────────────────────────────
     let parser_config = ParserConfig {
         window_durations: vec![8, 15, 30, 45, 75, 180],
@@ -154,6 +157,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         min_hold_secs: DEFAULT_MIN_HOLD_SECS,
         thin_notional: DEFAULT_THIN_NOTIONAL,
         wall_imbalance_multiplier: DEFAULT_WALL_IMBALANCE_MULTIPLIER,
+        stop_loss_pct: exec_config.risk.stop_loss_pct,
         symbol: Symbol::from(symbol.as_str()),
         exchange: Exchange::Bybit,
     };
@@ -162,10 +166,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut emitter = SignalEmitter::new(emitter_config);
 
     // ── Executor setup ────────────────────────────────────────────
-    let exec_config = ExecutorConfig::from_env();
     let (executor, sync_event_rx) = match Executor::new(exec_config.clone()).await {
         Ok(ex) => {
-            let arc_mutex = Arc::new(Mutex::new(ex));
+            let arc_mutex: Arc<Mutex<Executor>> = Arc::new(Mutex::new(ex));
+            let executor_arc: Arc<Mutex<Option<Arc<Mutex<Executor>>>>> =
+                Arc::new(Mutex::new(Some(Arc::clone(&arc_mutex))));
             let (account, positions, client, shutdown_flag, symbol, sync_interval) = {
                 let guard = arc_mutex.lock().await;
                 (
@@ -188,10 +193,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 shutdown_flag,
                 symbol,
                 sync_interval,
+                exec_config.risk.min_equity,
+                Arc::clone(&executor_arc),
                 { let guard = arc_mutex.lock().await; guard.sync_event_tx.clone() },
             );
             info!("[main] executor initialised");
-            (Arc::new(Mutex::new(Some(arc_mutex))), sync_event_rx)
+            (executor_arc, sync_event_rx)
         }
         Err(e) => {
             warn!("[main] executor init failed ({e}) — running in signal-only mode");
@@ -213,9 +220,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::select! {
             output = engine_rx.recv() => {
                 match output {
-                    Ok(data) => {
-                        process_event(&data, &mut parser, &mut emitter, &executor).await;
-                    }
+            Ok(data) => {
+                process_event(&data, &mut parser, &mut emitter, &executor).await;
+            }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         warn!("[main] bus lag: skipped {} messages", n);
                     }
@@ -230,6 +237,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(crate::executor::clientexec::SyncEvent::PositionClosed) => {
                         info!("[main] externally closed position — resetting emitter");
                         emitter.acknowledge_exit();
+                    }
+                    Ok(crate::executor::clientexec::SyncEvent::CircuitBreakerTriggered) => {
+                        info!("[main] circuit breaker triggered — attempting force close");
+                        let guard = executor.lock().await;
+                        if let Some(ref arc_mutex) = *guard {
+                            let mutex_arc = Arc::clone(arc_mutex);
+                            drop(guard);
+                            let ex = mutex_arc.lock().await;
+                            if let Err(e) = ex.force_close_all().await {
+                                error!("[main] circuit breaker force-close failed: {e}");
+                            }
+                        }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => {}
@@ -248,7 +267,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(ref arc_mutex) = *guard {
             let mutex_arc = Arc::clone(arc_mutex);
             drop(guard);
-            let mut ex = mutex_arc.lock().await;
+            let ex = mutex_arc.lock().await;
             ex.shutdown();
             ex.flush().await;
         }
@@ -273,9 +292,11 @@ async fn process_event(
         if let Some(ref arc_mutex) = *guard {
             let mutex_arc = Arc::clone(arc_mutex);
             drop(guard);
-            let mut ex = mutex_arc.lock().await;
+            let ex = mutex_arc.lock().await;
             if let Err(e) = ex.handle_signal(&signal).await {
                 tracing::error!("[main] executor error: {e}");
+                // Reset emitter state on any failure to prevent getting stuck
+                emitter.acknowledge_exit();
             } else {
                 match signal.signal_type {
                     SignalType::Exit => emitter.acknowledge_exit(),

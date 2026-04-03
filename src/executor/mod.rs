@@ -10,9 +10,10 @@ pub mod position;
 pub mod risk;
 
 pub use account::AccountState;
-pub use clientexec::{
-    Executor, ExecutorConfig, ExecutorError, FillEvent, TradeRecord, TsSec, now_secs,
+pub use clientexec::executor::{
+    Executor, ExecutorConfig, ExecutorError, FillEvent, SyncEvent, TradeRecord,
 };
+pub use clientexec::{now_secs, TsSec};
 pub use logger::TradeLogger;
 pub use position::PositionManager;
 pub use risk::{RiskConfig, RiskManager};

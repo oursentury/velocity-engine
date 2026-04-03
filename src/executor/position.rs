@@ -12,6 +12,7 @@
 
 use std::time::Instant;
 
+use crate::executor::clientexec::executor::now_secs;
 use crate::executor::FillEvent;
 use crate::provider::providertypes::{Price, Qty, Side, Symbol};
 
@@ -28,8 +29,10 @@ pub struct Position {
     pub entry_price: Price,
     /// Price of the most recent fill.
     pub last_price: Price,
-    /// Timestamp when the position was opened.
+    /// Timestamp when the position was opened (monotonic).
     pub opened_at: Instant,
+    /// Wall-clock timestamp (UTC seconds) when the position was opened.
+    pub opened_at_secs: u64,
     /// Timestamp of the last update.
     pub updated_at: Instant,
     /// Cumulative trading fees paid while building this position.
@@ -52,6 +55,7 @@ impl Position {
             updated_at: now,
             fees: fee,
             fill_count: 1,
+            opened_at_secs: now_secs(),
         }
     }
 
@@ -98,6 +102,9 @@ impl Position {
 
     /// Estimated break-even price including fees.
     pub fn break_even_price(&self) -> Price {
+        if self.qty == 0.0 {
+            return 0.0;
+        }
         let fee_adj = self.fees / self.qty;
         match self.side {
             Side::Buy => self.entry_price + fee_adj,
@@ -110,7 +117,7 @@ impl Position {
 #[derive(Debug, Clone)]
 pub struct PositionManager {
     symbol: Symbol,
-    current: Option<Position>,
+    pub current: Option<Position>,
     closed: Vec<ClosedPosition>,
 }
 
@@ -215,6 +222,7 @@ impl PositionManager {
             updated_at: now,
             fees: 0.0,
             fill_count: 1,
+            opened_at_secs: now_secs(),
         });
     }
 

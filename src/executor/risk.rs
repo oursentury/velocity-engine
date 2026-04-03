@@ -47,6 +47,9 @@ pub struct RiskConfig {
 
     /// Max open positions across all symbols (future multi-symbol support).
     pub max_open_positions: usize,
+
+    /// Stop loss as a fraction of entry price.  E.g. 0.02 = exit if price moves 2% against position.
+    pub stop_loss_pct: f64,
 }
 
 impl Default for RiskConfig {
@@ -55,10 +58,11 @@ impl Default for RiskConfig {
             max_daily_loss: -500.0,
             max_daily_trades: 20,
             max_position_size: 1.0,
-            min_equity: 0.0,
+            min_equity: 50.0,
             max_notional_per_trade: 10_000.0,
             daily_loss_limit_active: true,
             max_open_positions: 1,
+            stop_loss_pct: 0.02,
         }
     }
 }
@@ -141,6 +145,17 @@ impl RiskManager {
     /// Returns `true` if trading is currently allowed.
     pub fn is_trading_allowed(&self, account: &AccountState) -> bool {
         !self.state(account).is_blocked
+    }
+
+    /// Returns `true` if opening a new position is allowed.
+    /// Unlike `is_trading_allowed`, this does NOT check equity —
+    /// equity circuit-breaker only blocks new entries, not exits.
+    pub fn can_open_new_position(&self, account: &AccountState) -> bool {
+        !self.blocked_reason.is_some()
+            && (!self.config.daily_loss_limit_active
+                || !account.daily_loss_limit_hit(self.config.max_daily_loss.abs()))
+            && account.daily_stats.trade_count < self.config.max_daily_trades
+            && (account.equity >= self.config.min_equity || account.equity == 0.0)
     }
 
     /// Check if a proposed order quantity is within risk limits.
