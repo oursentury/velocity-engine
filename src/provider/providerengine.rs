@@ -170,6 +170,18 @@ pub struct BookSummary {
     /// Always equal to `SUMMARY_LEVELS` unless the book is shallower.
     pub levels_used: usize,
 
+    /// Notional of the top 3 ask levels (immediate wall).
+    pub top3_ask_notional: f64,
+
+    /// Notional of the top 3 bid levels (immediate wall).
+    pub top3_bid_notional: f64,
+
+    /// Notional of mid-book asks (levels 10-20).
+    pub mid_ask_notional: f64,
+
+    /// Notional of mid-book bids (levels 10-20).
+    pub mid_bid_notional: f64,
+
     /// Exchange-assigned sequence number of the book at this moment.
     pub seq: u64,
 }
@@ -663,6 +675,35 @@ fn build_summary(book: &OrderBook) -> BookSummary {
         .len()
         .min(book.top_levels(Side::Buy, SUMMARY_LEVELS).len());
 
+    // Top-3 notional (immediate wall, for entry thinness check).
+    let top3_ask_levels = book.top_levels(Side::Sell, 3);
+    let top3_bid_levels = book.top_levels(Side::Buy, 3);
+    let top3_ask_notional = top3_ask_levels
+        .iter()
+        .map(|l| l.price * l.qty)
+        .sum::<f64>();
+    let top3_bid_notional = top3_bid_levels
+        .iter()
+        .map(|l| l.price * l.qty)
+        .sum::<f64>();
+
+    // Mid-book notional: levels 5 onwards (skips immediate wall, catches bigger moves).
+    let mid_slice_start = SUMMARY_LEVELS.min(5);
+    let ask_levels = book.top_levels(Side::Sell, SUMMARY_LEVELS);
+    let bid_levels = book.top_levels(Side::Buy, SUMMARY_LEVELS);
+    let mid_ask_notional: f64 = ask_levels
+        .get(mid_slice_start..)
+        .unwrap_or_default()
+        .iter()
+        .map(|l| l.price * l.qty)
+        .sum();
+    let mid_bid_notional: f64 = bid_levels
+        .get(mid_slice_start..)
+        .unwrap_or_default()
+        .iter()
+        .map(|l| l.price * l.qty)
+        .sum();
+
     BookSummary {
         best_bid,
         best_ask,
@@ -673,6 +714,10 @@ fn build_summary(book: &OrderBook) -> BookSummary {
         passive_ask_notional,
         passive_bid_notional,
         levels_used,
+        top3_ask_notional,
+        top3_bid_notional,
+        mid_ask_notional,
+        mid_bid_notional,
         seq: book.seq,
     }
 }

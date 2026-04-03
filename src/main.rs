@@ -55,7 +55,11 @@ use tokio::signal::ctrl_c;
 use tokio::sync::{Mutex, broadcast};
 use tracing::{info, warn};
 
-use crate::engine::emitter::{EmitterConfig, Position as EmitterPosition, SignalEmitter};
+use crate::engine::emitter::{
+    DEFAULT_PRIMARY_WINDOW_SECS, DEFAULT_EXIT_WINDOW_SECS, DEFAULT_THIN_NOTIONAL,
+    DEFAULT_WALL_IMBALANCE_MULTIPLIER, EmitterConfig, Position as EmitterPosition,
+    SignalEmitter,
+};
 use crate::engine::parser::{FlowParser, ParserConfig};
 use crate::engine::types::{SignalType, StrategySignal};
 use crate::executor::{Executor, ExecutorConfig};
@@ -85,10 +89,10 @@ const DEFAULT_BOOK_THICK_THRESHOLD: f64 = 5.0;
 const DEFAULT_WARMUP_TRADES: usize = 5;
 
 /// Default warmup seconds before first signal.
-const DEFAULT_WARMUP_SECONDS: usize = 20;
+const DEFAULT_WARMUP_SECONDS: usize = 10;
 
 /// Default min hold seconds before exit conditions can fire.
-const DEFAULT_MIN_HOLD_SECS: usize = 60;
+const DEFAULT_MIN_HOLD_SECS: usize = 30;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -103,7 +107,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .parse::<bool>()
         .unwrap_or(false);
 
-    let symbol = std::env::var("SYMBOL").unwrap_or_else(|_| "BTCUSDT".to_string());
+    let symbol = std::env::var("SYMBOL").unwrap_or_else(|_| "SOLUSDT".to_string());
     let log_dir = std::env::var("LOG_DIR").unwrap_or_else(|_| "outputs".to_string());
 
     info!(
@@ -129,7 +133,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── Engine setup ──────────────────────────────────────────────
     let parser_config = ParserConfig {
-        window_durations: vec![15, 30, 60, 90, 150, 360],
+        window_durations: vec![8, 15, 30, 45, 75, 180],
         dominance_threshold: DEFAULT_DOMINANCE_THRESHOLD,
         min_trades: DEFAULT_MIN_TRADES,
         min_window_qty: DEFAULT_MIN_WINDOW_QTY,
@@ -139,6 +143,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let emitter_config = EmitterConfig {
         liquidity_levels: DEFAULT_LIQUIDITY_LEVELS,
+        primary_window_secs: DEFAULT_PRIMARY_WINDOW_SECS,
+        exit_window_secs: DEFAULT_EXIT_WINDOW_SECS,
         book_thin_threshold: DEFAULT_BOOK_THIN_THRESHOLD,
         book_thick_threshold: DEFAULT_BOOK_THICK_THRESHOLD,
         entry_size_ratio: 0.25,
@@ -146,6 +152,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         warmup_trades: DEFAULT_WARMUP_TRADES,
         warmup_seconds: DEFAULT_WARMUP_SECONDS,
         min_hold_secs: DEFAULT_MIN_HOLD_SECS,
+        thin_notional: DEFAULT_THIN_NOTIONAL,
+        wall_imbalance_multiplier: DEFAULT_WALL_IMBALANCE_MULTIPLIER,
         symbol: Symbol::from(symbol.as_str()),
         exchange: Exchange::Bybit,
     };
@@ -155,7 +163,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── Executor setup ────────────────────────────────────────────
     let exec_config = ExecutorConfig::from_env();
-    let executor = match Executor::new(exec_config.clone()).await {
+    let (executor, sync_event_rx) = match Executor::new(exec_config.clone()).await {
         Ok(ex) => {
             let arc_mutex = Arc::new(Mutex::new(ex));
             let (account, positions, client, shutdown_flag, symbol, sync_interval) = {
@@ -169,20 +177,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     guard.config.sync_interval_secs,
                 )
             };
+            let sync_event_rx = {
+                let guard = arc_mutex.lock().await;
+                guard.subscribe_sync_events()
+            };
             Executor::start_background_sync(
-                account, positions, client, shutdown_flag, symbol, sync_interval,
+                account,
+                positions,
+                client,
+                shutdown_flag,
+                symbol,
+                sync_interval,
+                { let guard = arc_mutex.lock().await; guard.sync_event_tx.clone() },
             );
             info!("[main] executor initialised");
-            Arc::new(Mutex::new(Some(arc_mutex)))
+            (Arc::new(Mutex::new(Some(arc_mutex))), sync_event_rx)
         }
         Err(e) => {
             warn!("[main] executor init failed ({e}) — running in signal-only mode");
-            Arc::new(Mutex::new(None))
+            (Arc::new(Mutex::new(None)), {
+                let (tx, rx) = tokio::sync::broadcast::channel(1);
+                drop(tx);
+                rx
+            })
         }
     };
 
     // ── Main loop ────────────────────────────────────────────────
     let mut engine_rx = provider.subscribe();
+    let mut sync_event_rx = sync_event_rx;
 
     info!("[main] engine and executor ready — watching for signals (Ctrl+C to exit)");
 
@@ -200,6 +223,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         info!("[main] bus closed — provider shut down");
                         break;
                     }
+                }
+            }
+            sync_event = sync_event_rx.recv() => {
+                match sync_event {
+                    Ok(crate::executor::clientexec::SyncEvent::PositionClosed) => {
+                        info!("[main] externally closed position — resetting emitter");
+                        emitter.acknowledge_exit();
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => {}
                 }
             }
             _ = ctrl_c() => {
@@ -253,6 +286,7 @@ async fn process_event(
                                 entry_price: pos.entry_price,
                                 quantity: pos.qty,
                                 opened_at: pos.opened_at,
+                                fees: pos.fees,
                             });
                         }
                     }

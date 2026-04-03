@@ -112,7 +112,7 @@ impl Default for ParserConfig {
             dominance_threshold: DEFAULT_DOMINANCE_THRESHOLD,
             min_trades: DEFAULT_MIN_TRADES,
             min_window_qty: DEFAULT_MIN_WINDOW_QTY,
-            symbol: Symbol::from("BTCUSDT"),
+            symbol: Symbol::from("SOLUSDT"),
             exchange: crate::provider::providertypes::Exchange::Bybit,
         }
     }

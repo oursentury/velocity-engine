@@ -43,12 +43,12 @@
 //! ## Output granularity
 //!
 //! The emitter records burst windows at 5 s, 10 s, 20 s, 30 s, 50 s,
-//! and 360 s granularity.  These are the inputs used for both entry
+//! and 180 s granularity.  These are the inputs used for both entry
 //! and exit decisions:
 //!
 //! - Short windows (5–20 s): entry triggers and fast exit signals
 //! - Medium windows (30–50 s): confirmation of persistence
-//! - Long windows (360 s): trend context and stale-signal filtering
+//! - Long windows (180 s): trend context and stale-signal filtering
 //!
 //! ## Future: ML for exits
 //!
@@ -59,15 +59,16 @@
 use crate::engine::parser::{ParsedState, WindowStats};
 use crate::engine::types::{ExitReason, SignalType, StrategySignal};
 use crate::provider::providertypes::{Price, Qty, Side, Symbol};
+use tracing::debug;
 
 /// Default number of book levels to inspect for liquidity thinness.
-pub const DEFAULT_LIQUIDITY_LEVELS: usize = 20;
+pub const DEFAULT_LIQUIDITY_LEVELS: usize = 5;
 
 /// Threshold for calling a book "thin" (base qty in top N levels).
 ///
 /// If the passive side has less than this quantity across the top
 /// `LIQUIDITY_LEVELS` levels, it is considered thin enough for entry.
-pub const DEFAULT_BOOK_THIN_THRESHOLD: Qty = 0.5;
+pub const DEFAULT_BOOK_THIN_THRESHOLD: Qty = 1.0;
 
 /// Threshold for calling a book "thick" (triggers exit).
 ///
@@ -79,6 +80,12 @@ pub const DEFAULT_BOOK_THICK_THRESHOLD: Qty = 5.0;
 /// Prevents our order from being the one that consumes the thin wall.
 pub const DEFAULT_ENTRY_SIZE_RATIO: f64 = 0.25;
 
+/// Min passive-side notional (USD) for a "thin" book entry.  Default: 20000.0.
+pub const DEFAULT_THIN_NOTIONAL: f64 = 20000.0;
+
+/// Min multiplier: our side mid-book notional must be this much larger than opposing side. Default: 1.2.
+pub const DEFAULT_WALL_IMBALANCE_MULTIPLIER: f64 = 0.8;
+
 /// Minimum notional value (quote) to consider trading.
 ///
 /// Filters out micro-liquidty events on penny-tick instruments.
@@ -89,13 +96,21 @@ pub const DEFAULT_MIN_NOTIONAL: f64 = 10.0;
 /// Gives the flow windows time to accumulate meaningful data.
 pub const DEFAULT_WARMUP_TRADES: usize = 5;
 pub const DEFAULT_WARMUP_SECONDS: usize = 20;
-pub const DEFAULT_MIN_HOLD_SECS: usize = 60;
+pub const DEFAULT_MIN_HOLD_SECS: usize = 30;
+pub const DEFAULT_PRIMARY_WINDOW_SECS: u64 = 30;
+pub const DEFAULT_EXIT_WINDOW_SECS: u64 = 60;
 
 /// Emitter configuration.  All fields are tunable at runtime.
 #[derive(Debug, Clone)]
 pub struct EmitterConfig {
     /// Number of book levels to inspect for liquidity thinness.  Default: 20.
     pub liquidity_levels: usize,
+
+    /// Primary window duration (seconds) for entry/exit evaluation.  Default: 30.
+    pub primary_window_secs: u64,
+
+    /// Window duration (seconds) for momentum loss exit evaluation.  Default: 120.
+    pub exit_window_secs: u64,
 
     /// Book thin threshold (base qty).  Default: 0.5.
     pub book_thin_threshold: Qty,
@@ -118,6 +133,12 @@ pub struct EmitterConfig {
     /// Min seconds to hold a position before exit conditions can fire.  Default: 60.
     pub min_hold_secs: usize,
 
+    /// Max passive-side notional (USD) for a "thin" book.  Default: 200.0.
+    pub thin_notional: f64,
+
+    /// Our side mid-book must be this many times larger than opposing side.  Default: 1.2.
+    pub wall_imbalance_multiplier: f64,
+
     /// Symbol this emitter is configured for.
     pub symbol: Symbol,
 
@@ -129,6 +150,8 @@ impl Default for EmitterConfig {
     fn default() -> Self {
         Self {
             liquidity_levels: DEFAULT_LIQUIDITY_LEVELS,
+            primary_window_secs: DEFAULT_PRIMARY_WINDOW_SECS,
+            exit_window_secs: DEFAULT_EXIT_WINDOW_SECS,
             book_thin_threshold: DEFAULT_BOOK_THIN_THRESHOLD,
             book_thick_threshold: DEFAULT_BOOK_THICK_THRESHOLD,
             entry_size_ratio: DEFAULT_ENTRY_SIZE_RATIO,
@@ -136,7 +159,9 @@ impl Default for EmitterConfig {
             warmup_trades: DEFAULT_WARMUP_TRADES,
             warmup_seconds: DEFAULT_WARMUP_SECONDS,
             min_hold_secs: DEFAULT_MIN_HOLD_SECS,
-            symbol: Symbol::from("BTCUSDT"),
+            thin_notional: DEFAULT_THIN_NOTIONAL,
+            wall_imbalance_multiplier: DEFAULT_WALL_IMBALANCE_MULTIPLIER,
+            symbol: Symbol::from("SOLUSDT"),
             exchange: crate::provider::providertypes::Exchange::Bybit,
         }
     }
@@ -149,15 +174,17 @@ pub struct Position {
     pub entry_price: Price,
     pub quantity: Qty,
     pub opened_at: std::time::Instant,
+    pub fees: Qty,
 }
 
 impl Position {
-    pub fn new(side: Side, entry_price: Price, quantity: Qty) -> Self {
+    pub fn new(side: Side, entry_price: Price, quantity: Qty, fees: Qty) -> Self {
         Self {
             side,
             entry_price,
             quantity,
             opened_at: std::time::Instant::now(),
+            fees,
         }
     }
 }
@@ -301,30 +328,70 @@ impl SignalEmitter {
         if self.warmup_counter < self.config.warmup_trades
             || elapsed_secs < self.config.warmup_seconds
         {
+            debug!(
+                "[emitter] warmup: trades={}/{} elapsed={}/{}s",
+                self.warmup_counter,
+                self.config.warmup_trades,
+                elapsed_secs,
+                self.config.warmup_seconds
+            );
             return None;
         }
 
-        let dominant_side = state.primary_signal?;
+        let dominant_side = match state.primary_signal {
+            Some(s) => s,
+            None => {
+                debug!("[emitter] no dominant side in any window");
+                return None;
+            }
+        };
 
         let book = state.book.as_ref()?;
 
-        let passive_qty = match dominant_side {
-            Side::Buy => book.passive_ask_qty,
-            Side::Sell => book.passive_bid_qty,
+        let (our_mid_notional, opposing_mid_notional) = match dominant_side {
+            Side::Buy => (book.mid_bid_notional, book.mid_ask_notional),
+            Side::Sell => (book.mid_ask_notional, book.mid_bid_notional),
         };
 
-        if passive_qty >= self.config.book_thin_threshold {
+        if opposing_mid_notional == 0.0 || our_mid_notional == 0.0 {
             return None;
         }
 
-        let trigger_window = self.config.liquidity_levels as u64;
-        let stats = state.windows.get(&trigger_window)?;
+        let wall_ratio = our_mid_notional / opposing_mid_notional;
+        if wall_ratio < self.config.wall_imbalance_multiplier {
+            debug!(
+                "[emitter] wall imbalance insufficient: our=${:.0} / opposing=${:.0} = {:.1}x < {:.1}x",
+                our_mid_notional,
+                opposing_mid_notional,
+                wall_ratio,
+                self.config.wall_imbalance_multiplier
+            );
+            return None;
+        }
+
+        let stats = match state.windows.get(&self.config.primary_window_secs) {
+            Some(s) => s,
+            None => {
+                debug!(
+                    "[emitter] no {}s window stats",
+                    self.config.primary_window_secs
+                );
+                return None;
+            }
+        };
 
         if !stats.is_dominant(
             crate::engine::parser::DEFAULT_DOMINANCE_THRESHOLD,
             crate::engine::parser::DEFAULT_MIN_TRADES,
             crate::engine::parser::DEFAULT_MIN_WINDOW_QTY,
         ) {
+            debug!(
+                "[emitter] window not dominant: imbalance={:.2} threshold={:.2} trades={} qty={:.2}",
+                stats.net_imbalance,
+                crate::engine::parser::DEFAULT_DOMINANCE_THRESHOLD,
+                stats.total_count,
+                stats.total_qty
+            );
             return None;
         }
 
@@ -332,18 +399,22 @@ impl SignalEmitter {
 
         let entry_price = book.mid_price;
 
-        let confidence = self.compute_confidence(state, dominant_side, passive_qty);
+        let confidence = self.compute_confidence(
+            state,
+            dominant_side,
+            our_mid_notional,
+            opposing_mid_notional,
+        );
 
         let stop_loss = self.compute_stop_loss(entry_price, dominant_side);
         let take_profit = self.compute_take_profit(entry_price, dominant_side);
 
         let reason = format!(
-            "Entry: {} dominance on {}s window (imbalance={:.2}), passive_qty={:.4} < thin_threshold={:.4}",
+            "Entry: {} dominance on {}s window (imbalance={:.2}), wall_ratio={:.1}x",
             dominant_side.debug_name(),
             stats.duration_secs,
             stats.net_imbalance,
-            passive_qty,
-            self.config.book_thin_threshold,
+            wall_ratio,
         );
 
         self.state = EmitterState::SignalPending;
@@ -359,7 +430,7 @@ impl SignalEmitter {
             reason,
             trigger_window_secs: stats.duration_secs,
             trigger_imbalance: stats.net_imbalance,
-            passive_book_qty: passive_qty,
+            passive_book_qty: our_mid_notional,
         })
     }
 
@@ -372,46 +443,56 @@ impl SignalEmitter {
             return None;
         }
 
-        let passive_qty = match position.side {
-            Side::Buy => state.book.as_ref()?.passive_bid_qty,
-            Side::Sell => state.book.as_ref()?.passive_ask_qty,
-        };
+        let book = state.book.as_ref()?;
 
-        if passive_qty >= self.config.book_thick_threshold {
-            return self.emit_exit(state, ExitReason::LiquidityThickened);
-        }
-
-        let stats = state.windows.values().find(|w| {
-            w.duration_secs <= 90
-                && w.is_dominant(
-                    crate::engine::parser::DEFAULT_DOMINANCE_THRESHOLD,
-                    crate::engine::parser::DEFAULT_MIN_TRADES,
-                    crate::engine::parser::DEFAULT_MIN_WINDOW_QTY,
-                )
-        });
-
-        if let Some(s) = stats {
-            if s.dominant_side != Some(position.side) {
-                return self.emit_exit(state, ExitReason::MomentumLoss);
-            }
-        } else {
-            if state.windows.values().any(|w| w.is_dominant(0.5, 2, 0.001)) {
-                return self.emit_exit(state, ExitReason::MomentumLoss);
-            }
-        }
-
-        if let Some(book) = &state.book {
-            if let Some(mid) = book.mid_price {
+        let unrealised_pnl = match book.mid_price {
+            Some(mid) => {
                 let pnl_per_unit = match position.side {
                     Side::Buy => mid - position.entry_price,
                     Side::Sell => position.entry_price - mid,
                 };
-
-                let sl = self.config.book_thin_threshold * 0.5;
-                if pnl_per_unit.abs() > sl {
-                    return self.emit_exit(state, ExitReason::StopLoss);
-                }
+                pnl_per_unit * position.quantity
             }
+            None => return None,
+        };
+
+        let estimated_exit_fee = unrealised_pnl.abs() * 0.00055;
+        let total_fees = position.fees + estimated_exit_fee;
+
+        if unrealised_pnl <= total_fees {
+            return None;
+        }
+
+        let (our_mid_notional, opposing_mid_notional) = match position.side {
+            Side::Buy => (book.mid_bid_notional, book.mid_ask_notional),
+            Side::Sell => (book.mid_ask_notional, book.mid_bid_notional),
+        };
+
+        if our_mid_notional == 0.0 || opposing_mid_notional == 0.0 {
+            return None;
+        }
+
+        let wall_flipped = our_mid_notional <= opposing_mid_notional;
+
+        let momentum_lost = {
+            let stats = state.windows.values().find(|w| {
+                w.duration_secs <= self.config.exit_window_secs
+                    && w.is_dominant(
+                        crate::engine::parser::DEFAULT_DOMINANCE_THRESHOLD,
+                        crate::engine::parser::DEFAULT_MIN_TRADES,
+                        crate::engine::parser::DEFAULT_MIN_WINDOW_QTY,
+                    )
+            });
+
+            if let Some(s) = stats {
+                s.dominant_side != Some(position.side)
+            } else {
+                state.windows.values().any(|w| w.is_dominant(0.5, 2, 0.001))
+            }
+        };
+
+        if wall_flipped && momentum_lost {
+            return self.emit_exit(state, ExitReason::LiquidityThickened);
         }
 
         None
@@ -445,7 +526,8 @@ impl SignalEmitter {
         &self,
         state: &ParsedState,
         dominant_side: Side,
-        passive_qty: Qty,
+        our_mid_notional: f64,
+        opposing_mid_notional: f64,
     ) -> f64 {
         let dominant_stats: Vec<&WindowStats> = state
             .windows
@@ -467,9 +549,14 @@ impl SignalEmitter {
 
         let imbalance_score = avg_imbalance;
 
-        let thinness_score = 1.0 - (passive_qty / self.config.book_thin_threshold).min(1.0);
+        let wall_ratio_score = if our_mid_notional > 0.0 && opposing_mid_notional > 0.0 {
+            (our_mid_notional / opposing_mid_notional / self.config.wall_imbalance_multiplier)
+                .min(1.0)
+        } else {
+            0.0
+        };
 
-        (count_score * 0.3 + imbalance_score * 0.4 + thinness_score * 0.3).clamp(0.0, 1.0)
+        (count_score * 0.3 + imbalance_score * 0.4 + wall_ratio_score * 0.3).clamp(0.0, 1.0)
     }
 
     fn compute_stop_loss(&self, entry_price: Option<Price>, side: Side) -> Option<Price> {
@@ -514,6 +601,8 @@ mod tests {
             book_thin_threshold: 0.5,
             warmup_trades: 1,
             warmup_seconds: 0,
+            thin_notional: 10.0,
+            wall_imbalance_multiplier: 1.2,
             ..Default::default()
         };
         let mut emitter = SignalEmitter::new(config);

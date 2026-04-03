@@ -42,13 +42,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
 
-use tokio::sync::Mutex;
+use tokio::sync::{broadcast, Mutex};
 use tracing::{error, info, warn};
 
 use crate::engine::types::{SignalType, StrategySignal};
 use crate::provider::providertypes::{Exchange, Price, Qty, Side, Symbol};
 use crate::provider::providerengine::ProviderOutput;
 use crate::executor::{AccountState, PositionManager, RiskConfig, RiskManager, TradeLogger};
+
+#[derive(Debug, Clone)]
+pub enum SyncEvent {
+    PositionClosed,
+}
 
 /// Unix timestamp in **seconds**.
 pub type TsSec = u64;
@@ -96,7 +101,7 @@ impl ExecutorConfig {
             .trim()
             .eq_ignore_ascii_case("true");
 
-        let symbol = std::env::var("SYMBOL").unwrap_or_else(|_| "BTCUSDT".to_string());
+        let symbol = std::env::var("SYMBOL").unwrap_or_else(|_| "SOLUSDT".to_string());
         let log_dir = std::env::var("LOG_DIR").unwrap_or_else(|_| "outputs".to_string());
 
         let (api_key, api_secret) = if testnet {
@@ -122,7 +127,7 @@ impl ExecutorConfig {
             observer_enabled: false,
             max_order_qty: 1.0,
             default_qty: 0.01,
-            sync_interval_secs: 30,
+            sync_interval_secs: 5,
         }
     }
 }
@@ -259,6 +264,7 @@ pub struct Executor {
     pub(crate) client: execbybit::BybitClient,
     observer_enabled: bool,
     pub(crate) shutdown_flag: Arc<AtomicBool>,
+    pub(crate) sync_event_tx: broadcast::Sender<SyncEvent>,
 }
 
 impl Executor {
@@ -285,6 +291,8 @@ impl Executor {
                 .map_err(|e| ExecutorError::LoggerInit(e.to_string()))?,
         );
 
+        let (sync_event_tx, _sync_event_rx) = broadcast::channel(8);
+
         let executor = Self {
             config,
             account,
@@ -294,6 +302,7 @@ impl Executor {
             client,
             observer_enabled: false,
             shutdown_flag: Arc::new(AtomicBool::new(false)),
+            sync_event_tx,
         };
 
         executor.sync_account().await;
@@ -320,13 +329,46 @@ impl Executor {
         shutdown_flag: Arc<AtomicBool>,
         symbol: Symbol,
         sync_interval_secs: u64,
-    ) {
+        sync_event_tx: broadcast::Sender<SyncEvent>,
+    ) where
+        broadcast::Sender<SyncEvent>: Clone,
+    {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(tokio::time::Duration::from_secs(sync_interval_secs));
             loop {
                 ticker.tick().await;
                 if shutdown_flag.load(Ordering::Relaxed) {
                     break;
+                }
+
+                if !client.has_credentials() {
+                    continue;
+                }
+
+                let positions_api = match client.get_positions(&symbol).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        warn!("[executor] periodic sync failed to fetch positions: {e}");
+                        continue;
+                    }
+                };
+
+                let has_position = positions_api.iter().any(|p| {
+                    p.size.as_ref()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .map(|s| s > 0.0)
+                        .unwrap_or(false)
+                });
+
+                {
+                    let mut pos_guard = positions.lock().await;
+                    if !has_position && pos_guard.current().is_some() {
+                        warn!(
+                            "[executor] externally closed position detected — clearing internal state"
+                        );
+                        pos_guard.clear_position();
+                        let _ = sync_event_tx.send(SyncEvent::PositionClosed);
+                    }
                 }
 
                 if !client.has_credentials() {
@@ -377,6 +419,10 @@ impl Executor {
             "[executor] background sync started | interval={}s",
             sync_interval_secs
         );
+    }
+
+    pub fn subscribe_sync_events(&self) -> broadcast::Receiver<SyncEvent> {
+        self.sync_event_tx.subscribe()
     }
 
     /// Sync open positions and account balance from Bybit, then update

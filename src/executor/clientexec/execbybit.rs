@@ -275,7 +275,7 @@ impl BybitClient {
             "symbol":        symbol.as_str(),
             "side":          side,
             "orderType":     order_type,
-            "qty":           order.qty.to_string(),
+            "qty":           format!("{:.1}", (order.qty * 10.0).floor() / 10.0),
             "clientOrderId": order.client_order_id,
         });
 
