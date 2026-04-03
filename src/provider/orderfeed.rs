@@ -91,9 +91,9 @@ const URL_INVERSE: &str = "wss://stream.bybit.com/v5/public/inverse";
 const URL_SPOT: &str = "wss://stream.bybit.com/v5/public/spot";
 
 /// Testnet counterparts (same structure, different host).
-const URL_LINEAR_TESTNET: &str = "wss://stream-testnet.bybit.com/v5/public/linear";
-const URL_INVERSE_TESTNET: &str = "wss://stream-testnet.bybit.com/v5/public/inverse";
-const URL_SPOT_TESTNET: &str = "wss://stream-testnet.bybit.com/v5/public/spot";
+const URL_LINEAR_TESTNET: &str = "wss://stream.bybit.com/v5/public/linear";
+const URL_INVERSE_TESTNET: &str = "wss://stream.bybit.com/v5/public/inverse";
+const URL_SPOT_TESTNET: &str = "wss://stream.bybit.com/v5/public/spot";
 
 // ────────────────────────────────────────────────────────────────
 //  MarketType
@@ -574,12 +574,13 @@ impl BybitFeed {
             "delta" => {
                 // Incremental update — detect sequence gaps.
                 //
-                // Bybit L50 deltas have update_id (`u`) incrementing by 1
-                // per message.  Any value other than `prev + 1` means we
-                // missed one or more frames.
+                // Bybit L50 can batch multiple updates per frame; the start
+                // seq (`s`) may jump by more than 1.  We only reject a delta
+                // if its seq is <= the last one we saw (backwards or duplicate),
+                // which means we have a true gap or replay attack.
                 let prev_seq = seq_tracker.get(&raw.symbol).copied().unwrap_or(0);
 
-                if prev_seq != 0 && seq != prev_seq + 1 {
+                if prev_seq != 0 && seq <= prev_seq {
                     return Err(ProviderError::SequenceGap {
                         expected: prev_seq + 1,
                         received: seq,

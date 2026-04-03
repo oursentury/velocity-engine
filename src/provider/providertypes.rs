@@ -69,7 +69,7 @@ pub type SeqNum = u64;
 /// For trades, `Side` always represents the **taker / aggressor**:
 /// - `Buy`  → a market buy order lifted the ask (bullish pressure).
 /// - `Sell` → a market sell order hit the bid  (bearish pressure).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Side {
     Buy,
     Sell,
@@ -119,7 +119,7 @@ pub enum Exchange {
 /// let s = Symbol::from("btcusdt");
 /// assert_eq!(s.as_str(), "BTCUSDT");
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Symbol(pub String);
 
 impl Symbol {

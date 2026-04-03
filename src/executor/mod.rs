@@ -1,1 +1,18 @@
-pub mod execbybit;
+//! # `executor/mod.rs`
+//!
+//! The **Executor** is the order-execution and account-management layer of
+//! the Velocity Engine.
+
+pub mod account;
+pub mod clientexec;
+pub mod logger;
+pub mod position;
+pub mod risk;
+
+pub use account::AccountState;
+pub use clientexec::{
+    Executor, ExecutorConfig, ExecutorError, FillEvent, TradeRecord, TsSec, now_secs,
+};
+pub use logger::TradeLogger;
+pub use position::PositionManager;
+pub use risk::{RiskConfig, RiskManager};
