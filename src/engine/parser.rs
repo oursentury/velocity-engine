@@ -61,7 +61,7 @@ use crate::provider::providertypes::{Price, Qty, Side, Symbol, Trade};
 ///
 /// These are the short recent windows mentioned in the strategy spec.
 /// The output at each interval is used as inputs for entry/exit decisions.
-pub const DEFAULT_WINDOW_DURATIONS: &[u64] = &[5, 10, 20, 30, 50, 120];
+pub const DEFAULT_WINDOW_DURATIONS: &[u64] = &[5, 10, 20, 30, 60, 120];
 
 /// Default threshold for calling a window "dominant".
 ///

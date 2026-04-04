@@ -98,7 +98,7 @@ pub const DEFAULT_WARMUP_TRADES: usize = 5;
 pub const DEFAULT_WARMUP_SECONDS: usize = 20;
 pub const DEFAULT_MIN_HOLD_SECS: usize = 30;
 pub const DEFAULT_PRIMARY_WINDOW_SECS: u64 = 30;
-pub const DEFAULT_EXIT_WINDOW_SECS: u64 = 60;
+pub const DEFAULT_EXIT_WINDOW_SECS: u64 = 120;
 
 /// Emitter configuration.  All fields are tunable at runtime.
 #[derive(Debug, Clone)]
@@ -439,6 +439,12 @@ impl SignalEmitter {
     }
 
     /// Check exit conditions against the current state.
+    ///
+    /// Exit logic: Use same dominance check as entry but on exit_window (120s).
+    /// If the exit emitter sees OPPOSITE side to our position → exit.
+    /// If it sees SAME side or no dominance → stay in trade.
+    ///
+    /// This is simpler and more robust than the previous wall_flipped && momentum_lost check.
     fn evaluate_exit(&mut self, state: &ParsedState) -> Option<StrategySignal> {
         let position = self.position.as_ref()?;
 
@@ -449,24 +455,7 @@ impl SignalEmitter {
 
         let book = state.book.as_ref()?;
 
-        let unrealised_pnl = match book.mid_price {
-            Some(mid) => {
-                let pnl_per_unit = match position.side {
-                    Side::Buy => mid - position.entry_price,
-                    Side::Sell => position.entry_price - mid,
-                };
-                pnl_per_unit * position.quantity
-            }
-            None => return None,
-        };
-
-        let estimated_exit_fee = unrealised_pnl.abs() * 0.00055;
-        let total_fees = position.fees + estimated_exit_fee;
-
-        if unrealised_pnl <= total_fees {
-            return None;
-        }
-
+        // Stop loss check
         let stop_loss_triggered = {
             let mid = book.mid_price?;
             let sl_distance = position.entry_price * self.config.stop_loss_pct;
@@ -484,36 +473,65 @@ impl SignalEmitter {
             return self.emit_exit(state, ExitReason::StopLoss);
         }
 
-        let (our_mid_notional, opposing_mid_notional) = match position.side {
-            Side::Buy => (book.mid_bid_notional, book.mid_ask_notional),
-            Side::Sell => (book.mid_ask_notional, book.mid_bid_notional),
+        // Break-even check: must be profitable after fees
+        let unrealised_pnl = match book.mid_price {
+            Some(mid) => {
+                let pnl_per_unit = match position.side {
+                    Side::Buy => mid - position.entry_price,
+                    Side::Sell => position.entry_price - mid,
+                };
+                pnl_per_unit * position.quantity
+            }
+            None => return None,
         };
 
-        if our_mid_notional == 0.0 || opposing_mid_notional == 0.0 {
+        let estimated_exit_fee = unrealised_pnl.abs() * 0.00055;
+        let total_fees = position.fees + estimated_exit_fee;
+
+        if unrealised_pnl > 0.0 && unrealised_pnl <= total_fees {
             return None;
         }
 
-        let wall_flipped = our_mid_notional <= opposing_mid_notional;
+        // Exit emitter: check the PRIMARY window (largest tracked) for dominance flip
+        // If opposing side becomes dominant on primary window → exit
+        // If same side remains dominant or no dominance → stay
+        // Must have at least 2 dominant windows confirming the flip to avoid false signals
+        let dominant_windows: Vec<&WindowStats> = state
+            .windows
+            .values()
+            .filter(|w| {
+                w.is_dominant(
+                    crate::engine::parser::DEFAULT_DOMINANCE_THRESHOLD,
+                    crate::engine::parser::DEFAULT_MIN_TRADES,
+                    crate::engine::parser::DEFAULT_MIN_WINDOW_QTY,
+                )
+            })
+            .collect();
 
-        let momentum_lost = {
-            let stats = state.windows.values().find(|w| {
-                w.duration_secs <= self.config.exit_window_secs
-                    && w.is_dominant(
-                        crate::engine::parser::DEFAULT_DOMINANCE_THRESHOLD,
-                        crate::engine::parser::DEFAULT_MIN_TRADES,
-                        crate::engine::parser::DEFAULT_MIN_WINDOW_QTY,
-                    )
-            });
+        // Check if OPPOSITE side is dominant on the PRIMARY (largest) window
+        if let Some(primary) = dominant_windows.iter().max_by_key(|w| w.duration_secs) {
+            if primary.dominant_side == Some(position.side.opposite()) {
+                // Require at least 2 windows to confirm the flip
+                let opposing_count = dominant_windows
+                    .iter()
+                    .filter(|w| w.dominant_side == Some(position.side.opposite()))
+                    .count();
 
-            if let Some(s) = stats {
-                s.dominant_side != Some(position.side)
-            } else {
-                state.windows.values().any(|w| w.is_dominant(0.5, 2, 0.001))
+                if opposing_count >= 2 {
+                    debug!(
+                        "[emitter] exit: opposing side {} dominant on {}s (primary), {} windows confirming",
+                        primary.dominant_side.unwrap().debug_name(),
+                        primary.duration_secs,
+                        opposing_count
+                    );
+                    return self.emit_exit(state, ExitReason::MomentumLoss);
+                } else {
+                    debug!(
+                        "[emitter] exit check: opposing side on primary {}s but only {} windows - waiting for confirmation",
+                        primary.duration_secs, opposing_count
+                    );
+                }
             }
-        };
-
-        if wall_flipped && momentum_lost {
-            return self.emit_exit(state, ExitReason::LiquidityThickened);
         }
 
         None

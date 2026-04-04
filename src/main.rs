@@ -56,9 +56,8 @@ use tokio::sync::{Mutex, broadcast};
 use tracing::{error, info, warn};
 
 use crate::engine::emitter::{
-    DEFAULT_PRIMARY_WINDOW_SECS, DEFAULT_EXIT_WINDOW_SECS, DEFAULT_THIN_NOTIONAL,
-    DEFAULT_WALL_IMBALANCE_MULTIPLIER, EmitterConfig, Position as EmitterPosition,
-    SignalEmitter,
+    DEFAULT_EXIT_WINDOW_SECS, DEFAULT_PRIMARY_WINDOW_SECS, DEFAULT_THIN_NOTIONAL,
+    DEFAULT_WALL_IMBALANCE_MULTIPLIER, EmitterConfig, Position as EmitterPosition, SignalEmitter,
 };
 use crate::engine::parser::{FlowParser, ParserConfig};
 use crate::engine::types::{SignalType, StrategySignal};
@@ -136,7 +135,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── Engine setup ──────────────────────────────────────────────
     let parser_config = ParserConfig {
-        window_durations: vec![8, 15, 30, 45, 75, 180],
+        window_durations: vec![5, 10, 20, 30, 60, 120],
         dominance_threshold: DEFAULT_DOMINANCE_THRESHOLD,
         min_trades: DEFAULT_MIN_TRADES,
         min_window_qty: DEFAULT_MIN_WINDOW_QTY,
@@ -195,7 +194,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 sync_interval,
                 exec_config.risk.min_equity,
                 Arc::clone(&executor_arc),
-                { let guard = arc_mutex.lock().await; guard.sync_event_tx.clone() },
+                {
+                    let guard = arc_mutex.lock().await;
+                    guard.sync_event_tx.clone()
+                },
             );
             info!("[main] executor initialised");
             (executor_arc, sync_event_rx)
@@ -222,6 +224,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match output {
             Ok(data) => {
                 process_event(&data, &mut parser, &mut emitter, &executor).await;
+
+                // Update reference price for demo mode fills
+                if let Some(ref book) = data.book {
+                    if let Some(mid) = book.mid_price {
+                        let guard = executor.lock().await;
+                        if let Some(ref arc_mutex) = *guard {
+                            let mutex_arc = Arc::clone(arc_mutex);
+                            drop(guard);
+                            let ex_guard = mutex_arc.lock().await;
+                            ex_guard.client.set_reference_price(mid);
+                        }
+                    }
+                }
             }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         warn!("[main] bus lag: skipped {} messages", n);

@@ -1,38 +1,51 @@
 # Velocity Engine
 
-A real-time liquidity-walking trade signal generator with exchange execution. The engine watches for persistent aggressive order flow that threatens to consume thin passive liquidity, generates signals, and executes orders on Bybit.
+A real-time liquidity-walking trade signal generator with Bybit exchange execution. The engine watches for persistent aggressive order flow that threatens to consume thin passive liquidity, generates signals, and executes orders on Bybit.
 
 ## Architecture
 
 ```
-Bybit WebSocket
-      │
-      ▼
+Bybit WebSocket (SOLUSDT)
+       │
+       ▼
 [Provider Engine]
   ├─ BybitFeed (WebSocket client)
   ├─ OrderBook (local book state)
   └─ Broadcast bus (ProviderOutput events)
-              │
-      ┌────────┴────────┐
-      ▼                 ▼
-[Engine task]    [Executor task]
-      │                 │
-      ▼                 ▼
- [Parser]          [BybitClient]
-  └─ Flow windows       └─ REST API
-  └─ (5s–120s)         └─ Order execution
-      │
-      ▼
- [Emitter]
-  └─ Entry/Exit signals
-      │
-      ▼
- [Executor]
-  ├─ RiskManager (daily loss limits)
-  ├─ PositionManager
-  ├─ AccountState
-  └─ TradeLogger → trades.jsonl
+               │
+       ┌────────┴────────┐
+       ▼                 ▼
+[Engine task]      [Executor task]
+       │                 │
+       ▼                 ▼
+  [Parser]          [BybitClient]
+   └─ Flow windows      └─ REST API
+   └─ (8s–180s)        └─ Order execution
+       │
+       ▼
+  [Emitter]
+   └─ Entry/Exit signals
+       │
+       ▼
+  [Executor]
+   ├─ RiskManager (daily loss limits, stop-loss)
+   ├─ PositionManager
+   ├─ AccountState
+   └─ TradeLogger → trades.jsonl
 ```
+
+## Current Configuration
+
+| Parameter | Value |
+|-----------|-------|
+| Symbol | SOLUSDT |
+| Primary window | 30s |
+| Exit momentum window | 120s |
+| Min hold | 30s |
+| Wall imbalance multiplier | 1.2x |
+| Stop loss | 2% |
+| Min equity | 50 USDT |
+| Demo fills | Use live mid-price |
 
 ## Modules
 
@@ -44,21 +57,21 @@ Bybit WebSocket
 
 ### Engine (`src/engine/`)
 
-- **Parser** (`parser.rs`) — Accumulates trades into rolling flow windows (5s, 10s, 20s, 30s, 50s, 120s). Computes `net_imbalance`, `dominant_side`, and `buy/sell_qty` per window.
+- **Parser** (`parser.rs`) — Accumulates trades into rolling flow windows [8s, 15s, 30s, 45s, 75s, 180s]. Computes `net_imbalance`, `dominant_side`, and `buy/sell_qty` per window.
 - **Emitter** (`emitter.rs`) — Evaluates entry/exit conditions. Emits `StrategySignal` with `Entry`, `Exit`, and `ScaleIn` types.
 - **Types** (`types.rs`) — Shared signal types across engine and executor.
 
 ### Executor (`src/executor/`)
 
-- **execbybit.rs** — Bybit V5 REST API client. Signs requests with HMAC-SHA256. Supports demo mode (simulated fills) and live trading.
-- **account.rs** — Tracks balance, equity, unrealised/realised PnL, daily PnL, win rate, and session statistics.
+- **execbybit.rs** — Bybit V5 REST API client. Signs requests with HMAC-SHA256 (hex encoding). Supports demo mode (simulated fills using live mid-price) and live trading.
+- **account.rs** — Tracks balance, equity, unrealised/realised PnL, daily stats, win/loss counts.
 - **position.rs** — Tracks open position state: direction, entry price, size, fees, unrealised PnL.
-- **risk.rs** — Circuit breaker with configurable daily loss limits, max position size, max daily trades, and min equity.
+- **risk.rs** — Circuit breaker with daily loss limits, max daily trades, min equity, and per-trade stop loss (2% default).
 - **logger.rs** — Writes completed trades to `trades.jsonl` in JSON-lines format.
 
 ### Observer (`src/observer/`)
 
-Placeholder for the ML component. The observer provides exit suggestions and confidence adjustments. It is toggleable via `ExecutorConfig::observer_enabled`. When disabled or unavailable, the executor uses only rule-based exits.
+Placeholder for the ML component. Currently disabled.
 
 ## Strategy: Liquidity Walking
 
@@ -68,26 +81,29 @@ The strategy captures medium-horizon price movements caused by market orders wal
 
 ### Entry Conditions (ALL must be met)
 
-1. **Dominant flow detected** — A rolling window shows persistent aggressive pressure on one side (`|net_imbalance| ≥ 0.60`, configurable).
-2. **Thin passive book** — The opposing side's top N levels (default: 20) contain less than `BOOK_THIN_THRESHOLD` (default: 0.5 base qty).
-3. **Order-size safety** — Suggested order size `< BOOK_THIN_THRESHOLD * ENTRY_SIZE_RATIO` (default: 0.25×).
+1. **Dominant flow detected** — A rolling window shows persistent aggressive pressure on one side (`|net_imbalance| ≥ 0.60`).
+2. **Wall imbalance > 1.2x** — Our side mid-book notional must be 1.2x larger than opposing side.
+3. **Min hold** — At least 30 seconds must pass before exit is considered.
 
-### Exit Conditions (ANY triggers exit)
+### Exit Conditions
 
-1. **Liquidity thickening** — Passive side quantity rises above `BOOK_THICK_THRESHOLD` (default: 5.0).
-2. **Momentum loss** — Dominance drops below threshold, or opposing side becomes dominant.
-3. **Opposing side takes over** — A shorter window shows the other side now has dominance.
+1. **Stop loss** — Exit if price moves 2% against position.
+2. **Break-even** — Unrealised PnL must exceed fees (0.055% taker fee).
+3. **Exit emitter** — Use same dominance check as entry on exit_window (120s). If opposing side becomes dominant → exit. If same side remains dominant → stay.
+
+Additionally:
+- **Equity circuit breaker** — Force close if equity < 50 USDT
 
 ### Flow Window Granularities
 
 | Window | Purpose |
 |--------|---------|
-| 5s | Ultra-short burst detection |
-| 10s | Short-term momentum |
-| 20s | Entry trigger window |
-| 30s | Medium confirmation |
-| 50s | Persistence confirmation |
-| 120s | Trend context / stale filter |
+| 8s | Ultra-short burst detection |
+| 15s | Short-term momentum |
+| 30s | Primary entry trigger |
+| 45s | Medium confirmation |
+| 75s | Persistence confirmation |
+| 180s | Trend context / stale filter |
 
 ## Configuration
 
@@ -95,11 +111,11 @@ The strategy captures medium-horizon price movements caused by market orders wal
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `TESTNET` | Use Bybit testnet | `false` |
-| `SYMBOL` | Trading pair | `BTCUSDT` |
+| `TESTNET` | Use Bybit demo API | `false` |
+| `SYMBOL` | Trading pair | `SOLUSDT` |
 | `LOG_DIR` | Log output directory | `outputs` |
-| `BYBIT_DEMO_KEY` | Testnet API key | (empty) |
-| `BYBIT_DEMO_SECRET` | Testnet API secret | (empty) |
+| `BYBIT_DEMO_KEY` | Demo API key | (empty) |
+| `BYBIT_DEMO_SECRET` | Demo API secret | (empty) |
 | `BYBIT_LIVE_KEY` | Mainnet API key | (empty) |
 | `BYBIT_LIVE_SECRET` | Mainnet API secret | (empty) |
 
@@ -107,16 +123,17 @@ The strategy captures medium-horizon price movements caused by market orders wal
 
 ```rust
 pub struct ExecutorConfig {
-    pub exchange: Exchange,              // Bybit for now
-    pub symbol: Symbol,                 // e.g. BTCUSDT
-    pub testnet: bool,                 // testnet vs mainnet
-    pub api_key: String,               // from .env
-    pub api_secret: String,            // from .env
-    pub risk: RiskConfig,              // daily loss limits, etc.
-    pub log_dir: String,              // output directory
-    pub observer_enabled: bool,        // ML toggle
-    pub max_order_qty: Qty,          // max order size (base)
-    pub default_qty: Qty,             // fallback order size
+    pub exchange: Exchange,              // Bybit
+    pub symbol: Symbol,                  // e.g. SOLUSDT
+    pub testnet: bool,                   // demo vs mainnet
+    pub api_key: String,                 // from .env
+    pub api_secret: String,             // from .env
+    pub risk: RiskConfig,                // daily loss limits, stop-loss
+    pub log_dir: String,                 // output directory
+    pub observer_enabled: bool,          // ML toggle (disabled)
+    pub max_order_qty: Qty,              // max order size
+    pub default_qty: Qty,                 // fallback order size
+    pub sync_interval_secs: u64,         // position sync interval (5s)
 }
 ```
 
@@ -126,56 +143,69 @@ pub struct ExecutorConfig {
 |-------|---------|-------------|
 | `max_daily_loss` | −500 USDT | Stop if daily PnL drops below this |
 | `max_daily_trades` | 20 | Max trades per UTC day |
-| `max_position_size` | 1.0 BTC | Max open position size |
-| `min_equity` | 100 USDT | Min equity before halting |
-| `max_notional_per_trade` | 10,000 USDT | Max notional per order |
-| `daily_loss_limit_active` | `true` | Toggle loss limits (disable in testing) |
+| `min_equity` | 50 USDT | Min equity before halting |
+| `stop_loss_pct` | 0.02 | Per-trade stop loss (2%) |
+| `daily_loss_limit_active` | `true` | Toggle loss limits |
 
 ## Running
 
 ```bash
-# Testnet (signal-only, no real orders)
+# Demo mode (simulated fills with live price)
 TESTNET=true cargo run
 
-# Testnet with simulated fills (requires API keys)
+# Demo mode with API keys
 TESTNET=true BYBIT_DEMO_KEY=xxx BYBIT_DEMO_SECRET=xxx cargo run
 
 # Production
 cargo run
 
 # Custom symbol
-SYMBOL=ETHUSDT cargo run
+SYMBOL=BTCUSDT cargo run
 ```
 
-Without API keys, the executor runs in **signal-only mode** — signals are generated and logged but no real orders are placed.
+Without API keys, the executor runs in **signal-only mode** — signals are generated and logged but no orders are placed.
 
 ## Trade Log Format
 
 Trades are written to `<log_dir>/trades.jsonl` (one JSON object per line):
 
 ```json
-{"client_order_id":"vel_abc123","symbol":"BTCUSDT","side":"Buy",
- "entry_price":65432.10,"exit_price":65610.50,"qty":0.01,
- "notional":654.32,"fee":0.33,"pnl":1.78,"is_win":true,
+{"client_order_id":"vel_abc123","symbol":"SOLUSDT","side":"Buy",
+ "entry_price":80.50,"exit_price":81.20,"qty":0.125,
+ "notional":10.06,"fee":0.005,"pnl":0.087,"is_win":true,
  "opened_at":1710000000,"closed_at":1710001200,
- "signal_type":"Entry","confidence":0.82,"reason":"Entry: BUY dominance…"}
+ "signal_type":"Entry","confidence":0.92,"reason":"Entry: BUY dominance…"}
 ```
 
-## Future Enhancements
+Sessions are written to `<log_dir>/sessions.jsonl`:
 
-- [ ] ML observer for exit timing optimization (in `src/observer/`)
-- [ ] User-data WebSocket for real-time fill events
-- [ ] Multi-symbol correlation analysis
-- [ ] Dynamic position sizing based on volatility
-- [ ] Binance executor (`binance_exec.rs`)
-- [ ] Dynamic stop-loss and take-profit from observer confidence
+```json
+{"date":"2026-04-03","realised_pnl":12.50,"fees":1.20,
+ "trade_count":5,"wins":3,"losses":2,"best_trade":5.00,"worst_trade":-2.10,
+ "starting_equity":100.0,"ending_equity":112.50}
+```
+
+## Reliability Fixes Applied
+
+- **Lock ordering fix** — Circuit breaker uses async event to avoid deadlocks
+- **TOCTOU fix** — Entry risk check now holds positions lock during check + execute
+- **Division by zero guard** — `break_even_price()` handles zero qty
+- **Exit side validation** — Logs warning if same-side fill detected during exit
+- **Emitter reset on failure** — Any failed signal resets emitter to prevent stuck state
+
+## Known Limitations
+
+- Exit requires BOTH wall_flipped AND momentum_lost (AND logic) — may delay exits in volatile markets
+- Demo mode uses simulated fills; real execution may differ
+- No retry logic for transient API failures
+- No multi-symbol support
 
 ## Dependencies
 
 - `tokio` — Async runtime
 - `tokio-tungstenite` — WebSocket client (provider)
 - `reqwest` — HTTP client (executor Bybit API)
-- `hmac` / `sha2` / `base64` — Bybit API signing
+- `hmac` / `sha2` — Bybit API signing
 - `serde` / `serde_json` — Serialization
 - `tracing` / `tracing-subscriber` — Structured logging
 - `futures-util` — Async utilities

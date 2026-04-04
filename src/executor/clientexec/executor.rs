@@ -639,15 +639,14 @@ impl Executor {
         let mut account = self.account.lock().await;
 
         if let Some(pnl) = unrealised_pnl {
-            // Validate exit side matches position to prevent erroneous same-side fills
-            if let Some(expected_side) = expected_exit_side {
-                if let Some(pos) = positions.current.as_ref() {
-                    if pos.side == expected_side {
-                        warn!(
-                            "[executor] same-side fill detected during exit: position={:?}, fill={:?}",
-                            pos.side, fill.side
-                        );
-                    }
+            // Validate exit: position side is pos.side, to close we submit opposite,
+            // so if fill.side == pos.side, that's an error (same-side fill)
+            if let Some(pos) = positions.current.as_ref() {
+                if fill.side == pos.side {
+                    warn!(
+                        "[executor] ERRONEOUS SAME-SIDE exit fill: position={:?}, fill={:?}",
+                        pos.side, fill.side
+                    );
                 }
             }
 
