@@ -56,10 +56,10 @@
 //! ML model (e.g. a lightweight online classifier) that learns optimal
 //! exit timing from historical signals and P&L data.
 
-use crate::engine::parser::{ParsedState, WindowStats};
+use crate::engine::parser::{ParsedState, ParserConfig, WindowStats};
 use crate::engine::types::{ExitReason, SignalType, StrategySignal};
 use crate::provider::providertypes::{Price, Qty, Side, Symbol};
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// Default number of book levels to inspect for liquidity thinness.
 pub const DEFAULT_LIQUIDITY_LEVELS: usize = 5;
@@ -145,6 +145,18 @@ pub struct EmitterConfig {
     /// Max consolidation time in seconds. Default: 120.
     pub max_consolidation_secs: u64,
 
+    /// Flow dominance threshold [0.0, 1.0]. Default: 0.60.
+    pub dominance_threshold: f64,
+
+    /// Min trades per window before it can signal. Default: 3.
+    pub min_trades: usize,
+
+    /// Min window quantity (base). Default: 0.001.
+    pub min_window_qty: f64,
+
+    /// Number of configured windows for confidence scoring. Default: 6.
+    pub num_windows: usize,
+
     /// Max passive-side notional (USD) for a "thin" book.  Default: 200.0.
     pub thin_notional: f64,
 
@@ -153,6 +165,9 @@ pub struct EmitterConfig {
 
     /// Stop loss as a fraction of entry price.  E.g. 0.02 = exit if price moves 2% against position.
     pub stop_loss_pct: f64,
+
+    /// Take profit as a fraction of entry price. E.g. 0.015 = 1.5% profit target.
+    pub take_profit_pct: f64,
 
     /// Symbol this emitter is configured for.
     pub symbol: Symbol,
@@ -175,13 +190,18 @@ impl Default for EmitterConfig {
             warmup_seconds: DEFAULT_WARMUP_SECONDS,
             min_hold_secs: DEFAULT_MIN_HOLD_SECS,
             min_confidence: 0.80,
+            loss_cooldown_secs: DEFAULT_LOSS_COOLDOWN_SECS,
+            max_consolidation_secs: DEFAULT_MAX_CONSOLIDATION_SECS,
+            dominance_threshold: crate::engine::parser::DEFAULT_DOMINANCE_THRESHOLD,
+            min_trades: crate::engine::parser::DEFAULT_MIN_TRADES,
+            min_window_qty: crate::engine::parser::DEFAULT_MIN_WINDOW_QTY,
+            num_windows: 6,
             thin_notional: DEFAULT_THIN_NOTIONAL,
             wall_imbalance_multiplier: DEFAULT_WALL_IMBALANCE_MULTIPLIER,
-            stop_loss_pct: 0.02,
+            stop_loss_pct: 0.05,
+            take_profit_pct: 0.5,
             symbol: Symbol::from("SOLUSDT"),
             exchange: crate::provider::providertypes::Exchange::Bybit,
-            loss_cooldown_secs: DEFAULT_LOSS_COOLDOWN_SECS,
-            max_consolidation_secs: 120,
         }
     }
 }
@@ -243,7 +263,8 @@ impl Default for EmitterState {
 ///     let output = rx.recv().await?;
 ///     parser.update(&output);
 ///
-///     if let Some(signal) = emitter.evaluate(&parser.state()) {
+///     let parser_config = ParserConfig::default();
+///     if let Some(signal) = emitter.evaluate(&parser.state(), &parser_config) {
 ///         executor_tx.send(signal).await?;
 ///     }
 /// }
@@ -256,6 +277,8 @@ pub struct SignalEmitter {
     started_at: std::time::Instant,
     consolidation_started_at: Option<std::time::Instant>,
     consecutive_losses: u32,
+    /// Set to `true` after the first entry. Skips warmup on subsequent trades.
+    has_traded: bool,
 }
 
 impl SignalEmitter {
@@ -269,6 +292,7 @@ impl SignalEmitter {
             started_at: std::time::Instant::now(),
             consolidation_started_at: None,
             consecutive_losses: 0,
+            has_traded: false,
         }
     }
 
@@ -280,10 +304,14 @@ impl SignalEmitter {
     /// This method is stateless with respect to the bus — it evaluates
     /// only the current `ParsedState`.  Position state is tracked
     /// internally via `self.position`.
-    pub fn evaluate(&mut self, state: &ParsedState) -> Option<StrategySignal> {
+    pub fn evaluate(
+        &mut self,
+        state: &ParsedState,
+        parser_config: &ParserConfig,
+    ) -> Option<StrategySignal> {
         match self.state {
-            EmitterState::Idle => self.evaluate_entry(state),
-            EmitterState::InPosition => self.evaluate_exit(state),
+            EmitterState::Idle => self.evaluate_entry(state, parser_config),
+            EmitterState::InPosition => self.evaluate_exit(state, parser_config),
             EmitterState::SignalPending => None,
         }
     }
@@ -296,6 +324,7 @@ impl SignalEmitter {
         if self.state == EmitterState::SignalPending {
             self.position = Some(position);
             self.state = EmitterState::InPosition;
+            self.has_traded = true;
         }
     }
 
@@ -326,8 +355,20 @@ impl SignalEmitter {
 
         self.position = None;
         self.state = EmitterState::Idle;
-        self.warmup_counter = 0;
-        self.started_at = std::time::Instant::now();
+    }
+
+    /// Restore a position from a previous session (e.g., on bot restart).
+    /// This allows the emitter to immediately start evaluating exit conditions.
+    pub fn restore_position(&mut self, position: Position) {
+        let side = position.side;
+        let entry_price = position.entry_price;
+        self.position = Some(position);
+        self.state = EmitterState::InPosition;
+        self.has_traded = true;
+        debug!(
+            "[emitter] position restored: {:?} at {:.2}",
+            side, entry_price
+        );
     }
 
     /// Called by the executor when a position is closed (legacy, no P&L).
@@ -376,21 +417,34 @@ impl SignalEmitter {
     }
 
     /// Check entry conditions against the current state.
-    fn evaluate_entry(&mut self, state: &ParsedState) -> Option<StrategySignal> {
-        self.warmup_counter += 1;
-
-        let elapsed_secs = self.started_at.elapsed().as_secs() as usize;
-        if self.warmup_counter < self.config.warmup_trades
-            || elapsed_secs < self.config.warmup_seconds
-        {
-            debug!(
-                "[emitter] warmup: trades={}/{} elapsed={}/{}s",
-                self.warmup_counter,
-                self.config.warmup_trades,
-                elapsed_secs,
-                self.config.warmup_seconds
-            );
+    fn evaluate_entry(
+        &mut self,
+        state: &ParsedState,
+        parser_config: &ParserConfig,
+    ) -> Option<StrategySignal> {
+        // Don't emit entries while book is stale (reconnecting)
+        if state.is_stale {
+            debug!("[emitter] skipping entry - book is stale");
             return None;
+        }
+
+        // Only enforce warmup on the very first trade of the session.
+        // After the first entry, skip warmup to avoid dead zones between trades.
+        if !self.has_traded {
+            self.warmup_counter += 1;
+            let elapsed_secs = self.started_at.elapsed().as_secs() as usize;
+            if self.warmup_counter < self.config.warmup_trades
+                || elapsed_secs < self.config.warmup_seconds
+            {
+                debug!(
+                    "[emitter] warmup: trades={}/{} elapsed={}/{}s",
+                    self.warmup_counter,
+                    self.config.warmup_trades,
+                    elapsed_secs,
+                    self.config.warmup_seconds
+                );
+                return None;
+            }
         }
 
         if let Some(consolidation_start) = self.consolidation_started_at {
@@ -423,6 +477,12 @@ impl SignalEmitter {
         };
 
         let book = state.book.as_ref()?;
+        let mid_price = book.mid_price?;
+
+        debug!(
+            "[emitter] entry check: dominant={:?} mid={:.2} bid_notional=${:.0} ask_notional=${:.0}",
+            dominant_side, mid_price, book.mid_bid_notional, book.mid_ask_notional
+        );
 
         let (our_mid_notional, opposing_mid_notional) = match dominant_side {
             Side::Buy => (book.mid_bid_notional, book.mid_ask_notional),
@@ -436,7 +496,7 @@ impl SignalEmitter {
         let wall_ratio = our_mid_notional / opposing_mid_notional;
         if wall_ratio < self.config.wall_imbalance_multiplier {
             debug!(
-                "[emitter] wall imbalance insufficient: our=${:.0} / opposing=${:.0} = {:.1}x < {:.1}x",
+                "[emitter] wall imbalance FAIL: our=${:.0} opp=${:.0} ratio={:.2}x < {:.1}x",
                 our_mid_notional,
                 opposing_mid_notional,
                 wall_ratio,
@@ -444,6 +504,11 @@ impl SignalEmitter {
             );
             return None;
         }
+
+        debug!(
+            "[emitter] wall imbalance OK: ratio={:.2}x >= {:.1}x",
+            wall_ratio, self.config.wall_imbalance_multiplier
+        );
 
         let stats = match state.windows.get(&self.config.primary_window_secs) {
             Some(s) => s,
@@ -457,19 +522,27 @@ impl SignalEmitter {
         };
 
         if !stats.is_dominant(
-            crate::engine::parser::DEFAULT_DOMINANCE_THRESHOLD,
-            crate::engine::parser::DEFAULT_MIN_TRADES,
-            crate::engine::parser::DEFAULT_MIN_WINDOW_QTY,
+            parser_config.dominance_threshold,
+            parser_config.min_trades,
+            parser_config.min_window_qty,
         ) {
             debug!(
-                "[emitter] window not dominant: imbalance={:.2} threshold={:.2} trades={} qty={:.2}",
+                "[emitter] window NOT dominant: imbalance={:.2} threshold={:.2} trades={} qty={:.4}",
                 stats.net_imbalance,
-                crate::engine::parser::DEFAULT_DOMINANCE_THRESHOLD,
+                parser_config.dominance_threshold,
                 stats.total_count,
                 stats.total_qty
             );
             return None;
         }
+
+        debug!(
+            "[emitter] window dominant: imbalance={:.2} threshold={:.2} trades={} qty={:.4}",
+            stats.net_imbalance,
+            parser_config.dominance_threshold,
+            stats.total_count,
+            stats.total_qty
+        );
 
         let suggested_qty = self.config.book_thin_threshold * self.config.entry_size_ratio;
 
@@ -484,11 +557,16 @@ impl SignalEmitter {
 
         if confidence < self.config.min_confidence {
             debug!(
-                "[emitter] confidence {:.2} below threshold {:.2} - skipping entry",
+                "[emitter] confidence FAIL: {:.2} < {:.2} - skipping entry",
                 confidence, self.config.min_confidence
             );
             return None;
         }
+
+        debug!(
+            "[emitter] confidence OK: {:.2} >= {:.2}",
+            confidence, self.config.min_confidence
+        );
 
         let stop_loss = self.compute_stop_loss(entry_price, dominant_side);
         let take_profit = self.compute_take_profit(entry_price, dominant_side);
@@ -525,8 +603,34 @@ impl SignalEmitter {
     /// If it sees SAME side or no dominance → stay in trade.
     ///
     /// This is simpler and more robust than the previous wall_flipped && momentum_lost check.
-    fn evaluate_exit(&mut self, state: &ParsedState) -> Option<StrategySignal> {
-        let position = self.position.as_ref()?;
+    fn evaluate_exit(
+        &mut self,
+        state: &ParsedState,
+        parser_config: &ParserConfig,
+    ) -> Option<StrategySignal> {
+        // Get position - if None, no exit possible
+        let position = match self.position.as_ref() {
+            Some(p) => p,
+            None => return None,
+        };
+
+        // If book goes stale while in position, exit to be safe
+        if state.is_stale {
+            warn!("[emitter] book went stale while in position - forcing exit");
+            return Some(StrategySignal {
+                signal_type: SignalType::Exit,
+                side: position.side.opposite(),
+                quantity: position.quantity,
+                entry_price: None,
+                stop_loss: None,
+                take_profit: None,
+                confidence: 1.0,
+                reason: "BookStale".to_string(),
+                trigger_window_secs: 0,
+                trigger_imbalance: 0.0,
+                passive_book_qty: 0.0,
+            });
+        }
 
         let held_secs = position.opened_at.elapsed().as_secs() as usize;
         if held_secs < self.config.min_hold_secs {
@@ -554,18 +658,18 @@ impl SignalEmitter {
         }
 
         // Break-even check: must be profitable after fees
-        let unrealised_pnl = match book.mid_price {
+        let (unrealised_pnl, estimated_exit_fee) = match book.mid_price {
             Some(mid) => {
                 let pnl_per_unit = match position.side {
                     Side::Buy => mid - position.entry_price,
                     Side::Sell => position.entry_price - mid,
                 };
-                pnl_per_unit * position.quantity
+                let notional = position.quantity * mid;
+                (pnl_per_unit * position.quantity, notional * 0.00055)
             }
             None => return None,
         };
 
-        let estimated_exit_fee = unrealised_pnl.abs() * 0.00055;
         let total_fees = position.fees + estimated_exit_fee;
 
         if unrealised_pnl > 0.0 && unrealised_pnl <= total_fees {
@@ -581,9 +685,9 @@ impl SignalEmitter {
             .values()
             .filter(|w| {
                 w.is_dominant(
-                    crate::engine::parser::DEFAULT_DOMINANCE_THRESHOLD,
-                    crate::engine::parser::DEFAULT_MIN_TRADES,
-                    crate::engine::parser::DEFAULT_MIN_WINDOW_QTY,
+                    parser_config.dominance_threshold,
+                    parser_config.min_trades,
+                    parser_config.min_window_qty,
                 )
             })
             .collect();
@@ -591,13 +695,13 @@ impl SignalEmitter {
         // Check if OPPOSITE side is dominant on the PRIMARY (largest) window
         if let Some(primary) = dominant_windows.iter().max_by_key(|w| w.duration_secs) {
             if primary.dominant_side == Some(position.side.opposite()) {
-                // Require all 6 windows to confirm the flip
+                // Require at least 4 windows to confirm the flip
                 let opposing_count = dominant_windows
                     .iter()
                     .filter(|w| w.dominant_side == Some(position.side.opposite()))
                     .count();
 
-                if opposing_count == 6 {
+                if opposing_count >= 4 {
                     debug!(
                         "[emitter] exit: opposing side {} dominant on {}s (primary), {} windows confirming",
                         primary.dominant_side.unwrap().debug_name(),
@@ -654,7 +758,7 @@ impl SignalEmitter {
             .filter(|w| w.dominant_side == Some(dominant_side))
             .collect();
 
-        let count_score = (dominant_stats.len() as f64 / 6.0).min(1.0);
+        let count_score = (dominant_stats.len() as f64 / state.windows.len() as f64).min(1.0);
 
         let avg_imbalance = if dominant_stats.is_empty() {
             0.0
@@ -689,7 +793,7 @@ impl SignalEmitter {
 
     fn compute_take_profit(&self, entry_price: Option<Price>, side: Side) -> Option<Price> {
         let ep = entry_price?;
-        let tp_distance = ep * 0.015;
+        let tp_distance = ep * self.config.take_profit_pct;
         match side {
             Side::Buy => Some(ep + tp_distance),
             Side::Sell => Some(ep - tp_distance),
@@ -729,7 +833,8 @@ mod tests {
         let mut state = ParsedState::default();
         state.primary_signal = Some(Side::Buy);
 
-        let signal = emitter.evaluate(&state);
+        let config = ParserConfig::default();
+        let signal = emitter.evaluate(&state, &config);
         assert!(signal.is_none(), "Should not signal without book data");
     }
 }

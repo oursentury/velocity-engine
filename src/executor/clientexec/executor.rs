@@ -50,7 +50,6 @@ pub struct ExecutorConfig {
     pub api_secret: String,
     pub risk: RiskConfig,
     pub log_dir: String,
-    pub observer_enabled: bool,
     pub max_order_qty: Qty,
     pub default_qty: Qty,
     pub sync_interval_secs: u64,
@@ -86,7 +85,6 @@ impl ExecutorConfig {
             api_secret,
             risk: RiskConfig::default(),
             log_dir,
-            observer_enabled: false,
             max_order_qty: 1.0,
             default_qty: 0.01,
             sync_interval_secs: 5,
@@ -213,10 +211,10 @@ pub struct Executor {
     risk: Arc<Mutex<RiskManager>>,
     pub(crate) logger: Arc<TradeLogger>,
     pub(crate) client: super::execbybit::BybitClient,
-    observer_enabled: bool,
     pub(crate) shutdown_flag: Arc<AtomicBool>,
     pub(crate) sync_event_tx: broadcast::Sender<SyncEvent>,
     last_trade_pnl: Arc<Mutex<Option<f64>>>,
+    entry_in_progress: Arc<AtomicBool>,
 }
 
 impl Executor {
@@ -252,10 +250,10 @@ impl Executor {
             risk,
             logger,
             client,
-            observer_enabled: false,
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             sync_event_tx,
             last_trade_pnl: Arc::new(Mutex::new(None)),
+            entry_in_progress: Arc::new(AtomicBool::new(false)),
         };
 
         executor.sync_account().await;
@@ -264,13 +262,6 @@ impl Executor {
         Ok(executor)
     }
 
-    pub fn set_observer(&mut self, enabled: bool) {
-        self.observer_enabled = enabled;
-        info!(
-            "[executor] observer (ML) {}",
-            if enabled { "enabled" } else { "disabled" }
-        );
-    }
 
     pub async fn take_last_trade_pnl(&self) -> Option<f64> {
         self.last_trade_pnl.lock().await.take()
@@ -284,11 +275,8 @@ impl Executor {
         symbol: Symbol,
         sync_interval_secs: u64,
         min_equity: Price,
-        executor: Arc<Mutex<Option<Arc<Mutex<Self>>>>>,
         sync_event_tx: broadcast::Sender<SyncEvent>,
-    ) where
-        broadcast::Sender<SyncEvent>: Clone,
-    {
+    ) {
         tokio::spawn(async move {
             let mut ticker =
                 tokio::time::interval(tokio::time::Duration::from_secs(sync_interval_secs));
@@ -382,6 +370,41 @@ impl Executor {
 
     pub fn subscribe_sync_events(&self) -> broadcast::Receiver<SyncEvent> {
         self.sync_event_tx.subscribe()
+    }
+
+    /// Place an order with exponential-backoff retry.
+    ///
+    /// Retries up to `max_retries` times on failure.
+    /// Delays: 500ms, 1s, 2s, 4s, … capped at 4s.
+    async fn place_order_with_retry(
+        &self,
+        order: &Order,
+        max_retries: u32,
+    ) -> Result<FillEvent, ExecutorError> {
+        let mut last_err = ExecutorError::OrderFailed("no attempts made".into());
+        for attempt in 0..=max_retries {
+            if attempt > 0 {
+                let delay_ms = 500 * 2u64.pow((attempt - 1).min(3));
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                warn!(
+                    "[executor] order retry {}/{} after {}ms",
+                    attempt, max_retries, delay_ms
+                );
+            }
+            match self.client.place_order(order, &self.config.symbol).await {
+                Ok(fill) => return Ok(fill),
+                Err(e) => {
+                    last_err = ExecutorError::OrderFailed(format!("{e}"));
+                    error!(
+                        "[executor] order attempt {}/{} failed: {}",
+                        attempt + 1,
+                        max_retries + 1,
+                        last_err
+                    );
+                }
+            }
+        }
+        Err(last_err)
     }
 
     async fn sync_positions_from_exchange(&self) {
@@ -513,11 +536,22 @@ impl Executor {
     }
 
     async fn execute_entry(&self, signal: &StrategySignal) -> Result<(), ExecutorError> {
+        // Prevent concurrent entries from starting while one is in flight
+        if self.entry_in_progress.compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        ).is_err() {
+            return Err(ExecutorError::AlreadyInPosition);
+        }
+
         // Acquire positions lock first to ensure atomic check + execute
         let mut positions_guard = self.positions.lock().await;
         
         // Check if already in position
         if positions_guard.current().is_some() {
+            self.entry_in_progress.store(false, std::sync::atomic::Ordering::SeqCst);
             return Err(ExecutorError::AlreadyInPosition);
         }
 
@@ -525,12 +559,14 @@ impl Executor {
         let account_snap = { self.account.lock().await.clone() };
         let risk_guard = self.risk.lock().await;
         if !risk_guard.can_open_new_position(&account_snap) {
+            self.entry_in_progress.store(false, std::sync::atomic::Ordering::SeqCst);
             return Err(ExecutorError::RiskBlocked);
         }
         drop(risk_guard);
 
         let qty = signal.quantity.min(self.config.max_order_qty);
         if qty <= 0.0 {
+            self.entry_in_progress.store(false, std::sync::atomic::Ordering::SeqCst);
             return Err(ExecutorError::InvalidQuantity(qty));
         }
 
@@ -544,9 +580,9 @@ impl Executor {
             order.client_order_id, order.side, order.qty
         );
 
-        match self.client.place_order(&order, &self.config.symbol).await {
+        let res = match self.place_order_with_retry(&order, 3).await {
             Ok(filled) => {
-                self.record_fill(&filled, signal, None, None, None, order.client_order_id.clone(), None)
+                self.record_fill(&filled, signal, None, None, None, order.client_order_id.clone(), None, None)
                     .await;
                 Ok(())
             }
@@ -554,7 +590,10 @@ impl Executor {
                 error!("[executor] order failed: {e}");
                 Err(ExecutorError::OrderFailed(e.to_string()))
             }
-        }
+        };
+
+        self.entry_in_progress.store(false, std::sync::atomic::Ordering::SeqCst);
+        res
     }
 
     async fn execute_exit(&self, signal: &StrategySignal) -> Result<(), ExecutorError> {
@@ -583,7 +622,7 @@ impl Executor {
 
         let order = Order::new_market(self.config.symbol.clone(), exit_side, pos.qty);
         let client_order_id = order.client_order_id.clone();
-        let opened_at = pos.opened_at_secs;
+        let _opened_at = pos.opened_at_secs;
         let expected_exit_side = Some(pos.side); // For exit validation
 
         info!(
@@ -591,7 +630,7 @@ impl Executor {
             order.client_order_id, order.side, order.qty
         );
 
-        match self.client.place_order(&order, &self.config.symbol).await {
+        match self.place_order_with_retry(&order, 5).await {
             Ok(filled) => {
                 let pnl = match pos.side {
                     Side::Buy => {
@@ -605,8 +644,9 @@ impl Executor {
                 // Store PNL for consolidation timer
                 *self.last_trade_pnl.lock().await = Some(pnl);
                 
+                let total_fees = pos.fees + filled.fee;
                 let opened_at = now_secs().saturating_sub(pos.opened_at.elapsed().as_secs());
-                self.record_fill(&filled, signal, Some(pos.entry_price), Some(pnl), Some(opened_at), client_order_id, expected_exit_side)
+                self.record_fill(&filled, signal, Some(pos.entry_price), Some(pnl), Some(opened_at), client_order_id, expected_exit_side, Some(total_fees))
                     .await;
                 Ok(())
             }
@@ -625,9 +665,9 @@ impl Executor {
         let qty = signal.quantity.min(self.config.max_order_qty);
         let order = Order::new_market(self.config.symbol.clone(), signal.side.into(), qty);
 
-        match self.client.place_order(&order, &self.config.symbol).await {
+        match self.place_order_with_retry(&order, 3).await {
             Ok(filled) => {
-                self.record_fill(&filled, signal, None, None, None, order.client_order_id.clone(), None)
+                self.record_fill(&filled, signal, None, None, None, order.client_order_id.clone(), None, None)
                     .await;
                 Ok(())
             }
@@ -644,6 +684,7 @@ impl Executor {
         opened_at: Option<TsSec>,
         client_order_id: String,
         expected_exit_side: Option<Side>,
+        total_fees: Option<Qty>,
     ) {
         let mut positions = self.positions.lock().await;
         let mut account = self.account.lock().await;
@@ -672,7 +713,7 @@ impl Executor {
                 exit_price: Some(fill.price),
                 qty: fill.qty,
                 notional: fill.price * fill.qty,
-                fee: fill.fee,
+                fee: total_fees.unwrap_or(fill.fee),
                 pnl: Some(pnl),
                 is_win,
                 opened_at: opened_at.unwrap_or_else(now_secs),
@@ -686,7 +727,7 @@ impl Executor {
                 error!("[executor] failed to log trade: {e}");
             }
 
-            account.record_trade_outcome(pnl, fill.fee, fill.price * fill.qty);
+            account.record_trade_outcome(pnl, total_fees.unwrap_or(fill.fee), fill.price * fill.qty);
             positions.current = None;
         } else {
             let record = TradeRecord {
@@ -738,7 +779,7 @@ impl Executor {
             order.client_order_id, order.side, order.qty
         );
 
-        match self.client.place_order(&order, &self.config.symbol).await {
+        match self.place_order_with_retry(&order, 5).await {
             Ok(filled) => {
                 let pnl = match pos.side {
                     Side::Buy => {
@@ -748,6 +789,7 @@ impl Executor {
                         (pos.entry_price - filled.price) * pos.qty - pos.fees - filled.fee
                     }
                 };
+                let total_fees = pos.fees + filled.fee;
                 let fake_signal = StrategySignal {
                     signal_type: SignalType::Exit,
                     side: pos.side,
@@ -761,7 +803,7 @@ impl Executor {
                     trigger_imbalance: 0.0,
                     passive_book_qty: 0.0,
                 };
-                self.record_fill(&filled, &fake_signal, Some(pos.entry_price), Some(pnl), None, client_order_id, Some(pos.side))
+                self.record_fill(&filled, &fake_signal, Some(pos.entry_price), Some(pnl), None, client_order_id, Some(pos.side), Some(total_fees))
                     .await;
                 let _ = self.sync_event_tx.send(SyncEvent::PositionClosed);
                 Ok(())

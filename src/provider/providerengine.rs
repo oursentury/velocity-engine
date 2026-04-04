@@ -687,22 +687,24 @@ fn build_summary(book: &OrderBook) -> BookSummary {
         .map(|l| l.price * l.qty)
         .sum::<f64>();
 
-    // Mid-book notional: levels 5 onwards (skips immediate wall, catches bigger moves).
-    let mid_slice_start = SUMMARY_LEVELS.min(5);
-    let ask_levels = book.top_levels(Side::Sell, SUMMARY_LEVELS);
-    let bid_levels = book.top_levels(Side::Buy, SUMMARY_LEVELS);
+    // Mid-book notional: all levels we receive (L50 = 50 levels)
+    // This captures the full passive liquidity for wall imbalance check.
+    let all_levels = SUMMARY_LEVELS.max(50);
+    let ask_levels = book.top_levels(Side::Sell, all_levels);
+    let bid_levels = book.top_levels(Side::Buy, all_levels);
     let mid_ask_notional: f64 = ask_levels
-        .get(mid_slice_start..)
-        .unwrap_or_default()
         .iter()
         .map(|l| l.price * l.qty)
         .sum();
     let mid_bid_notional: f64 = bid_levels
-        .get(mid_slice_start..)
-        .unwrap_or_default()
         .iter()
         .map(|l| l.price * l.qty)
         .sum();
+
+    debug!(
+        "[book_summary] mid_bid_notional=${:.0} mid_ask_notional=${:.0} (bid_levels={}, ask_levels={})",
+        mid_bid_notional, mid_ask_notional, bid_levels.len(), ask_levels.len()
+    );
 
     BookSummary {
         best_bid,
@@ -834,20 +836,21 @@ fn setup_logging_and_bus(
     let file_appender = tracing_appender::rolling::never(log_dir, "provider.log");
     let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
 
-    // File layer: DEBUG and above, no ANSI codes (plain text for grep).
+    // File layer: only our app's DEBUG logs
     let file_layer = fmt::layer()
         .with_writer(non_blocking)
         .with_ansi(false)
         .with_target(true)
         .with_thread_ids(false)
-        .with_filter(EnvFilter::new("debug"));
+        .with_filter(EnvFilter::new("velocity_engine=debug"));
 
     // Stdout layer: INFO and above, with ANSI colour for terminals.
+    // Only show INFO from our crate, suppress noisy external crates.
     let stdout_layer = fmt::layer()
         .with_writer(std::io::stdout)
         .with_ansi(true)
         .with_target(false)
-        .with_filter(EnvFilter::new("info"));
+        .with_filter(EnvFilter::new("velocity_engine=info,hyper_util=warn,tokio=warn,reqwest=warn"));
 
     // Install as the process-wide global subscriber.
     tracing_subscriber::registry()

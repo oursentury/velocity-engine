@@ -91,9 +91,9 @@ const URL_INVERSE: &str = "wss://stream.bybit.com/v5/public/inverse";
 const URL_SPOT: &str = "wss://stream.bybit.com/v5/public/spot";
 
 /// Testnet counterparts (same structure, different host).
-const URL_LINEAR_TESTNET: &str = "wss://stream.bybit.com/v5/public/linear";
-const URL_INVERSE_TESTNET: &str = "wss://stream.bybit.com/v5/public/inverse";
-const URL_SPOT_TESTNET: &str = "wss://stream.bybit.com/v5/public/spot";
+const URL_LINEAR_TESTNET: &str = "wss://stream-testnet.bybit.com/v5/public/linear";
+const URL_INVERSE_TESTNET: &str = "wss://stream-testnet.bybit.com/v5/public/inverse";
+const URL_SPOT_TESTNET: &str = "wss://stream-testnet.bybit.com/v5/public/spot";
 
 // ────────────────────────────────────────────────────────────────
 //  MarketType

@@ -111,16 +111,7 @@ pub struct DailyStats {
 impl DailyStats {
     /// Returns today's date string in UTC.
     pub fn today_utc() -> String {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        let secs = now.as_secs();
-        // UTC days since epoch
-        let days = secs / 86_400;
-        let year = 1970 + days / 365;
-        let yday = days % 365;
-        // Simple approximation; good enough for logging
-        format!("{}-{:03}", year, yday)
+        chrono::Utc::now().format("%Y-%m-%d").to_string()
     }
 
     /// Record a completed trade in daily stats.

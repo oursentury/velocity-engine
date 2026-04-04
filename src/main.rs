@@ -45,7 +45,6 @@
 
 mod engine;
 mod executor;
-mod observer;
 mod provider;
 
 use std::path::Path;
@@ -65,7 +64,9 @@ use crate::engine::types::{SignalType, StrategySignal};
 use crate::executor::{Executor, ExecutorConfig};
 use crate::provider::orderfeed::{BybitFeedConfig, MarketType};
 use crate::provider::providerengine::{ProviderOutput, initialize};
-use crate::provider::providertypes::{Exchange, StreamTopic, SubscriptionRequest, Symbol};
+use crate::provider::providertypes::{
+    Exchange, MarketEvent, StreamTopic, SubscriptionRequest, Symbol,
+};
 
 /// Default number of book levels for liquidity inspection.
 const DEFAULT_LIQUIDITY_LEVELS: usize = 20;
@@ -86,10 +87,10 @@ const DEFAULT_BOOK_THIN_THRESHOLD: f64 = 0.5;
 const DEFAULT_BOOK_THICK_THRESHOLD: f64 = 5.0;
 
 /// Default warmup trades before first signal.
-const DEFAULT_WARMUP_TRADES: usize = 500;
+const DEFAULT_WARMUP_TRADES: usize = 5;
 
 /// Default warmup seconds before first signal.
-const DEFAULT_WARMUP_SECONDS: usize = 120;
+const DEFAULT_WARMUP_SECONDS: usize = 30;
 
 /// Default min hold seconds before exit conditions can fire.
 const DEFAULT_MIN_HOLD_SECS: usize = 30;
@@ -136,7 +137,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── Engine setup ──────────────────────────────────────────────
     let parser_config = ParserConfig {
-        window_durations: vec![5, 10, 20, 30, 60, 120],
+        window_durations: vec![5, 10, 20, 30, 60, 90, 120],
         dominance_threshold: DEFAULT_DOMINANCE_THRESHOLD,
         min_trades: DEFAULT_MIN_TRADES,
         min_window_qty: DEFAULT_MIN_WINDOW_QTY,
@@ -156,65 +157,95 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         warmup_seconds: DEFAULT_WARMUP_SECONDS,
         min_hold_secs: DEFAULT_MIN_HOLD_SECS,
         min_confidence: 0.80,
+        loss_cooldown_secs: DEFAULT_LOSS_COOLDOWN_SECS,
+        max_consolidation_secs: DEFAULT_MAX_CONSOLIDATION_SECS,
+        dominance_threshold: DEFAULT_DOMINANCE_THRESHOLD,
+        min_trades: DEFAULT_MIN_TRADES,
+        min_window_qty: DEFAULT_MIN_WINDOW_QTY,
+        num_windows: parser_config.window_durations.len(),
         thin_notional: DEFAULT_THIN_NOTIONAL,
         wall_imbalance_multiplier: DEFAULT_WALL_IMBALANCE_MULTIPLIER,
         stop_loss_pct: exec_config.risk.stop_loss_pct,
+        take_profit_pct: 0.015,
         symbol: Symbol::from(symbol.as_str()),
         exchange: Exchange::Bybit,
-        loss_cooldown_secs: DEFAULT_LOSS_COOLDOWN_SECS,
-        max_consolidation_secs: DEFAULT_MAX_CONSOLIDATION_SECS,
     };
 
     let mut parser = FlowParser::new(parser_config);
     let mut emitter = SignalEmitter::new(emitter_config);
 
     // ── Executor setup ────────────────────────────────────────────
-    let (executor, sync_event_rx) = match Executor::new(exec_config.clone()).await {
-        Ok(ex) => {
-            let arc_mutex: Arc<Mutex<Executor>> = Arc::new(Mutex::new(ex));
-            let executor_arc: Arc<Mutex<Option<Arc<Mutex<Executor>>>>> =
-                Arc::new(Mutex::new(Some(Arc::clone(&arc_mutex))));
-            let (account, positions, client, shutdown_flag, symbol, sync_interval) = {
-                let guard = arc_mutex.lock().await;
-                (
-                    Arc::clone(&guard.account),
-                    Arc::clone(&guard.positions),
-                    guard.client.clone(),
-                    Arc::clone(&guard.shutdown_flag),
-                    guard.config.symbol.clone(),
-                    guard.config.sync_interval_secs,
-                )
+    let (executor, sync_event_rx): (Option<Arc<Mutex<Executor>>>, _) =
+        match Executor::new(exec_config.clone()).await {
+            Ok(ex) => {
+                let executor = Arc::new(Mutex::new(ex));
+                let (
+                    account,
+                    positions,
+                    client,
+                    shutdown_flag,
+                    symbol,
+                    sync_interval,
+                    sync_event_tx,
+                ) = {
+                    let guard = executor.lock().await;
+                    (
+                        Arc::clone(&guard.account),
+                        Arc::clone(&guard.positions),
+                        guard.client.clone(),
+                        Arc::clone(&guard.shutdown_flag),
+                        guard.config.symbol.clone(),
+                        guard.config.sync_interval_secs,
+                        guard.sync_event_tx.clone(),
+                    )
+                };
+                let sync_event_rx = {
+                    let guard = executor.lock().await;
+                    guard.subscribe_sync_events()
+                };
+                Executor::start_background_sync(
+                    account,
+                    positions,
+                    client,
+                    shutdown_flag,
+                    symbol,
+                    sync_interval,
+                    exec_config.risk.min_equity,
+                    sync_event_tx,
+                );
+                info!("[main] executor initialised");
+                (Some(executor), sync_event_rx)
+            }
+            Err(e) => {
+                warn!("[main] executor init failed ({e}) — running in signal-only mode");
+                (None, {
+                    let (tx, rx) = tokio::sync::broadcast::channel(1);
+                    drop(tx);
+                    rx
+                })
+            }
+        };
+
+    // ── Restore positions on startup ─────────────────────────────────
+    if let Some(ref exec) = executor {
+        let ex = exec.lock().await;
+        let positions = ex.positions.lock().await;
+        if let Some(pos) = positions.current() {
+            let emitter_pos = crate::engine::emitter::Position {
+                side: pos.side,
+                entry_price: pos.entry_price,
+                quantity: pos.qty,
+                fees: pos.fees,
+                opened_at: std::time::Instant::now(),
             };
-            let sync_event_rx = {
-                let guard = arc_mutex.lock().await;
-                guard.subscribe_sync_events()
-            };
-            Executor::start_background_sync(
-                account,
-                positions,
-                client,
-                shutdown_flag,
-                symbol,
-                sync_interval,
-                exec_config.risk.min_equity,
-                Arc::clone(&executor_arc),
-                {
-                    let guard = arc_mutex.lock().await;
-                    guard.sync_event_tx.clone()
-                },
+            emitter.restore_position(emitter_pos);
+            info!(
+                "[main] restored open position: {:?} {} @ {:.2}",
+                pos.side, pos.qty, pos.entry_price
             );
-            info!("[main] executor initialised");
-            (executor_arc, sync_event_rx)
         }
-        Err(e) => {
-            warn!("[main] executor init failed ({e}) — running in signal-only mode");
-            (Arc::new(Mutex::new(None)), {
-                let (tx, rx) = tokio::sync::broadcast::channel(1);
-                drop(tx);
-                rx
-            })
-        }
-    };
+        drop(positions);
+    }
 
     // ── Main loop ────────────────────────────────────────────────
     let mut engine_rx = provider.subscribe();
@@ -232,12 +263,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Update reference price for demo mode fills
                 if let Some(ref book) = data.book {
                     if let Some(mid) = book.mid_price {
-                        let guard = executor.lock().await;
-                        if let Some(ref arc_mutex) = *guard {
-                            let mutex_arc = Arc::clone(arc_mutex);
-                            drop(guard);
-                            let ex_guard = mutex_arc.lock().await;
-                            ex_guard.client.set_reference_price(mid);
+                        if let Some(exec) = executor.as_ref() {
+                            let ex = exec.lock().await;
+                            ex.client.set_reference_price(mid);
                         }
                     }
                 }
@@ -259,13 +287,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     Ok(crate::executor::clientexec::SyncEvent::CircuitBreakerTriggered) => {
                         info!("[main] circuit breaker triggered — attempting force close");
-                        let guard = executor.lock().await;
-                        if let Some(ref arc_mutex) = *guard {
-                            let mutex_arc = Arc::clone(arc_mutex);
-                            drop(guard);
-                            let ex = mutex_arc.lock().await;
+                        if let Some(exec) = executor.as_ref() {
+                            let ex = exec.lock().await;
                             if let Err(e) = ex.force_close_all().await {
                                 error!("[main] circuit breaker force-close failed: {e}");
+                            }
+                            // Get PNL for consolidation timer
+                            if let Some(pnl) = ex.take_last_trade_pnl().await {
+                                emitter.acknowledge_exit_with_pnl(pnl);
+                            } else {
+                                emitter.acknowledge_exit();
                             }
                         }
                     }
@@ -281,15 +312,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     info!("[main] main loop exited — flushing executor session log");
-    {
-        let guard = executor.lock().await;
-        if let Some(ref arc_mutex) = *guard {
-            let mutex_arc = Arc::clone(arc_mutex);
-            drop(guard);
-            let ex = mutex_arc.lock().await;
-            ex.shutdown();
-            ex.flush().await;
-        }
+    if let Some(exec) = executor.as_ref() {
+        let ex = exec.lock().await;
+        ex.shutdown();
+        ex.flush().await;
     }
     provider.shutdown();
     info!("[main] shutdown complete");
@@ -300,18 +326,26 @@ async fn process_event(
     output: &ProviderOutput,
     parser: &mut FlowParser,
     emitter: &mut SignalEmitter,
-    executor: &Arc<Mutex<Option<Arc<Mutex<Executor>>>>>,
+    executor: &Option<Arc<Mutex<Executor>>>,
 ) {
+    // Handle feed reconnection - mark parser stale
+    if matches!(output.event, MarketEvent::FeedReconnected { .. }) {
+        parser.mark_stale();
+        return;
+    }
+
+    // Handle snapshot after reconnection - mark parser fresh
+    if matches!(output.event, MarketEvent::BookSnapshot { .. }) && parser.is_stale() {
+        parser.mark_fresh();
+    }
+
     parser.update(output);
 
-    if let Some(signal) = emitter.evaluate(parser.state()) {
+    if let Some(signal) = emitter.evaluate(parser.state(), parser.config()) {
         handle_signal(&signal);
 
-        let guard = executor.lock().await;
-        if let Some(ref arc_mutex) = *guard {
-            let mutex_arc = Arc::clone(arc_mutex);
-            drop(guard);
-            let ex = mutex_arc.lock().await;
+        if let Some(exec) = executor {
+            let ex = exec.lock().await;
             if let Err(e) = ex.handle_signal(&signal).await {
                 tracing::error!("[main] executor error: {e}");
                 // Reset emitter state on any failure to prevent getting stuck

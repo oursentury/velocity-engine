@@ -185,6 +185,9 @@ pub struct ParsedState {
     /// Book summary at the time of the last update (for liquidity checks).
     pub book: Option<BookSummary>,
 
+    /// Whether the book is stale (feed disconnected/reconnecting).
+    pub is_stale: bool,
+
     /// Stats for each tracked window duration, keyed by duration in seconds.
     pub windows: std::collections::HashMap<u64, WindowStats>,
 
@@ -205,6 +208,7 @@ impl Default for ParsedState {
         Self {
             symbol: Symbol::from("UNKNOWN"),
             book: None,
+            is_stale: false,
             windows: std::collections::HashMap::new(),
             primary_signal: None,
             last_trade_ts: None,
@@ -376,6 +380,27 @@ impl FlowParser {
     #[inline]
     pub fn state(&self) -> &ParsedState {
         &self.state
+    }
+
+    /// Mark the state as stale (feed disconnected).
+    /// This clears trade windows to prevent stale signal generation.
+    #[inline]
+    pub fn mark_stale(&mut self) {
+        self.state.is_stale = true;
+        self.state.windows.clear();
+        self.state.primary_signal = None;
+    }
+
+    /// Mark the state as fresh (snapshot received after reconnect).
+    #[inline]
+    pub fn mark_fresh(&mut self) {
+        self.state.is_stale = false;
+    }
+
+    /// Check if state is stale.
+    #[inline]
+    pub fn is_stale(&self) -> bool {
+        self.state.is_stale
     }
 
     /// Returns the config.

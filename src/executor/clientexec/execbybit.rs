@@ -67,7 +67,7 @@ use sha2::Sha256;
 use tracing::{debug, info, warn};
 
 use crate::executor::clientexec::{
-    ExecutorError, FillEvent, Order, OrderSide, OrderType, now_ms,
+    ExecutorError, FillEvent, Order, OrderSide, OrderType, now_ms, now_secs,
 };
 use crate::provider::providertypes::{Price, Side, Symbol};
 
@@ -176,7 +176,9 @@ impl BybitClient {
     }
 
     fn get_reference_price(&self) -> Price {
-        let bits = self.reference_price.load(std::sync::atomic::Ordering::Relaxed);
+        let bits = self
+            .reference_price
+            .load(std::sync::atomic::Ordering::Relaxed);
         f64::from_bits(bits)
     }
 
@@ -216,10 +218,10 @@ impl BybitClient {
     fn make_signature(&self, sign_input: &str) -> (u64, String) {
         let ts = now_ms();
         let payload = format!("{}{}{}{}", ts, self.api_key, RECV_WINDOW, sign_input);
-        debug!(
-            "[bybit] sign payload: {}",
-            &payload[..payload.len().min(300)]
-        );
+        //debug!(
+        //    "[bybit] sign payload: {}",
+        //    &payload[..payload.len().min(300)]
+        //);
         (ts, self.sign(&payload))
     }
 
@@ -294,7 +296,7 @@ impl BybitClient {
             "symbol":        symbol.as_str(),
             "side":          side,
             "orderType":     order_type,
-            "qty":           format!("{:.1}", (order.qty * 10.0).floor() / 10.0),
+            "qty":           format!("{:.1}", order.qty),  // 1 decimal place for SOL
             "clientOrderId": order.client_order_id,
         });
 
@@ -354,7 +356,136 @@ impl BybitClient {
             symbol.as_str()
         );
 
-        // Return a simulated fill until the user-data WebSocket is implemented.
+        let order_id = json
+            .get("result")
+            .and_then(|r| r.get("orderId"))
+            .and_then(|id| id.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        if order_id.is_empty() {
+            return Err(ExecutorError::ExchangeError(
+                "orderId missing from Bybit response".to_string(),
+            ));
+        }
+
+        // Poll execution/list for the exact fill price and cumulative fee
+        for _ in 0..5 {
+            tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+            let query_string = Self::build_query_string(vec![
+                ("category", "linear"),
+                ("symbol", symbol.as_str()),
+                ("orderId", &order_id),
+            ]);
+
+            let (ts, signature) = self.make_signature(&query_string);
+            let url = format!("{}/v5/execution/list?{}", self.base_url, query_string);
+
+            if let Ok(resp) = self
+                .http
+                .get(&url)
+                .header("X-BAPI-API-KEY", &self.api_key)
+                .header("X-BAPI-SIGN", &signature)
+                .header("X-BAPI-TIMESTAMP", ts.to_string())
+                .header("X-BAPI-RECV-WINDOW", RECV_WINDOW.to_string())
+                .send()
+                .await
+            {
+                if let Ok(exec_json) = resp.json::<Value>().await {
+                    let ret_code = exec_json
+                        .get("retCode")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(-1);
+                    if ret_code != 0 {
+                        let msg = exec_json
+                            .get("retMsg")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("?");
+                        warn!(
+                            "[bybit] execution/list retCode={ret_code} msg={msg} orderId={}",
+                            order_id
+                        );
+                    } else {
+                        let list = exec_json
+                            .get("result")
+                            .and_then(|r| r.get("list"))
+                            .and_then(|l| l.as_array());
+
+                        if let Some(list) = list {
+                            if list.is_empty() {
+                                debug!(
+                                    "[bybit] execution/list returned empty for order {}",
+                                    order_id
+                                );
+                                continue;
+                            }
+                            let mut total_qty = 0.0;
+                            let mut total_val = 0.0;
+                            let mut total_fee = 0.0;
+                            let currency = list[0]
+                                .get("feeCurrency")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("USDT")
+                                .to_string();
+                            let ex_ts = list[0]
+                                .get("execTime")
+                                .and_then(|v| v.as_str())
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(0);
+
+                            for exec in list {
+                                let q: f64 = exec
+                                    .get("execQty")
+                                    .and_then(|v| v.as_str())
+                                    .and_then(|v| v.parse().ok())
+                                    .unwrap_or(0.0);
+                                let p: f64 = exec
+                                    .get("execPrice")
+                                    .and_then(|v| v.as_str())
+                                    .and_then(|v| v.parse().ok())
+                                    .unwrap_or(0.0);
+                                let f: f64 = exec
+                                    .get("execFee")
+                                    .and_then(|v| v.as_str())
+                                    .and_then(|v| v.parse().ok())
+                                    .unwrap_or(0.0);
+                                total_qty += q;
+                                total_val += q * p;
+                                total_fee += f;
+                            }
+
+                            let avg_price = if total_qty > 0.0 {
+                                total_val / total_qty
+                            } else {
+                                0.0
+                            };
+
+                            return Ok(FillEvent {
+                                exchange_order_id: order_id,
+                                symbol: symbol.clone(),
+                                side: match order.side {
+                                    OrderSide::Buy => Side::Buy,
+                                    OrderSide::Sell => Side::Sell,
+                                },
+                                qty: total_qty,
+                                price: avg_price,
+                                fee: total_fee,
+                                fee_currency: currency,
+                                exchange_ts: ex_ts,
+                                received_at: now_secs(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fallback to simulated fill if execution parsing fails
+        warn!(
+            "[bybit] failed to fetch real execution detail for order {}, returning simulated fill",
+            order_id
+        );
         self.simulate_fill(order, symbol).await
     }
 
@@ -391,7 +522,7 @@ impl BybitClient {
 
         let url = format!("{}/v5/position/list?{query_string}", self.base_url);
 
-        debug!("[bybit] GET {url} | ts={ts}");
+        //debug!("[bybit] GET {url} | ts={ts}");
 
         let resp = self
             .http
@@ -471,12 +602,9 @@ impl BybitClient {
         let query_string = Self::build_query_string(vec![("accountType", account_type)]);
         let (ts, signature) = self.make_signature(&query_string);
 
-        let url = format!(
-            "{}/v5/account/wallet-balance?{query_string}",
-            self.base_url
-        );
+        let url = format!("{}/v5/account/wallet-balance?{query_string}", self.base_url);
 
-        debug!("[bybit] GET {url} | accountType={account_type}");
+        //debug!("[bybit] GET {url} | accountType={account_type}");
 
         let resp = self
             .http
@@ -497,10 +625,7 @@ impl BybitClient {
         let ret_code = json.get("retCode").and_then(|v| v.as_i64()).unwrap_or(-1);
 
         if ret_code != 0 {
-            let msg = json
-                .get("retMsg")
-                .and_then(|v| v.as_str())
-                .unwrap_or("?");
+            let msg = json.get("retMsg").and_then(|v| v.as_str()).unwrap_or("?");
             debug!(
                 "[bybit] wallet-balance accountType={account_type} retCode={ret_code} msg={msg}"
             );
@@ -511,9 +636,7 @@ impl BybitClient {
 
         let usdt = Self::extract_usdt_balance(&json);
 
-        info!(
-            "[bybit] wallet balance | accountType={account_type} usdt_balance={usdt:.4}"
-        );
+        info!("[bybit] wallet balance | accountType={account_type} usdt_balance={usdt:.4}");
 
         Ok(usdt)
     }
@@ -577,9 +700,7 @@ impl BybitClient {
             if mid > 0.0 {
                 mid
             } else {
-                warn!(
-                    "[bybit] no reference price set — using placeholder for simulated fill"
-                );
+                warn!("[bybit] no reference price set — using placeholder for simulated fill");
                 80.0 // SOLUSDT placeholder
             }
         };
@@ -696,7 +817,9 @@ mod tests {
             api_secret: "testsecret".to_string(),
             base_url: BYBIT_API_TESTNET,
             testnet: true,
-            reference_price: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0.0_f64.to_bits())),
+            reference_price: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+                0.0_f64.to_bits(),
+            )),
         };
 
         let sig = client.sign("any_payload");
