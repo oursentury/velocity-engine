@@ -216,6 +216,7 @@ pub struct Executor {
     observer_enabled: bool,
     pub(crate) shutdown_flag: Arc<AtomicBool>,
     pub(crate) sync_event_tx: broadcast::Sender<SyncEvent>,
+    last_trade_pnl: Arc<Mutex<Option<f64>>>,
 }
 
 impl Executor {
@@ -254,6 +255,7 @@ impl Executor {
             observer_enabled: false,
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             sync_event_tx,
+            last_trade_pnl: Arc::new(Mutex::new(None)),
         };
 
         executor.sync_account().await;
@@ -268,6 +270,10 @@ impl Executor {
             "[executor] observer (ML) {}",
             if enabled { "enabled" } else { "disabled" }
         );
+    }
+
+    pub async fn take_last_trade_pnl(&self) -> Option<f64> {
+        self.last_trade_pnl.lock().await.take()
     }
 
     pub fn start_background_sync(
@@ -595,6 +601,10 @@ impl Executor {
                         (pos.entry_price - filled.price) * pos.qty - pos.fees - filled.fee
                     }
                 };
+                
+                // Store PNL for consolidation timer
+                *self.last_trade_pnl.lock().await = Some(pnl);
+                
                 let opened_at = now_secs().saturating_sub(pos.opened_at.elapsed().as_secs());
                 self.record_fill(&filled, signal, Some(pos.entry_price), Some(pnl), Some(opened_at), client_order_id, expected_exit_side)
                     .await;

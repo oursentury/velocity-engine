@@ -99,6 +99,8 @@ pub const DEFAULT_WARMUP_SECONDS: usize = 20;
 pub const DEFAULT_MIN_HOLD_SECS: usize = 30;
 pub const DEFAULT_PRIMARY_WINDOW_SECS: u64 = 30;
 pub const DEFAULT_EXIT_WINDOW_SECS: u64 = 120;
+pub const DEFAULT_LOSS_COOLDOWN_SECS: u64 = 5;
+pub const DEFAULT_MAX_CONSOLIDATION_SECS: u64 = 120;
 
 /// Emitter configuration.  All fields are tunable at runtime.
 #[derive(Debug, Clone)]
@@ -133,6 +135,16 @@ pub struct EmitterConfig {
     /// Min seconds to hold a position before exit conditions can fire.  Default: 60.
     pub min_hold_secs: usize,
 
+    /// Min confidence threshold for entry signals. Default: 0.80.
+    pub min_confidence: f64,
+
+    /// Seconds to stay out after a loss before re-entering. Default: 0.
+    /// Each consecutive loss adds this many seconds to the cooldown.
+    pub loss_cooldown_secs: u64,
+
+    /// Max consolidation time in seconds. Default: 120.
+    pub max_consolidation_secs: u64,
+
     /// Max passive-side notional (USD) for a "thin" book.  Default: 200.0.
     pub thin_notional: f64,
 
@@ -162,11 +174,14 @@ impl Default for EmitterConfig {
             warmup_trades: DEFAULT_WARMUP_TRADES,
             warmup_seconds: DEFAULT_WARMUP_SECONDS,
             min_hold_secs: DEFAULT_MIN_HOLD_SECS,
+            min_confidence: 0.80,
             thin_notional: DEFAULT_THIN_NOTIONAL,
             wall_imbalance_multiplier: DEFAULT_WALL_IMBALANCE_MULTIPLIER,
             stop_loss_pct: 0.02,
             symbol: Symbol::from("SOLUSDT"),
             exchange: crate::provider::providertypes::Exchange::Bybit,
+            loss_cooldown_secs: DEFAULT_LOSS_COOLDOWN_SECS,
+            max_consolidation_secs: 120,
         }
     }
 }
@@ -239,6 +254,8 @@ pub struct SignalEmitter {
     position: Option<Position>,
     warmup_counter: usize,
     started_at: std::time::Instant,
+    consolidation_started_at: Option<std::time::Instant>,
+    consecutive_losses: u32,
 }
 
 impl SignalEmitter {
@@ -250,6 +267,8 @@ impl SignalEmitter {
             position: None,
             warmup_counter: 0,
             started_at: std::time::Instant::now(),
+            consolidation_started_at: None,
+            consecutive_losses: 0,
         }
     }
 
@@ -281,6 +300,38 @@ impl SignalEmitter {
     }
 
     /// Called by the executor when a position is closed.
+    /// Reports the P&L to update consolidation timer on losses.
+    pub fn acknowledge_exit_with_pnl(&mut self, pnl: f64) {
+        // Only trigger consolidation for actual losses (negative PNL)
+        // PNL = 0.0 or positive means win or unknown - don't trigger consolidation
+        if pnl < 0.0 {
+            self.consecutive_losses += 1;
+            let cooldown = self.config.loss_cooldown_secs as f64 * self.consecutive_losses as f64;
+            let max_cooldown = self.config.max_consolidation_secs as f64;
+            let actual_cooldown = cooldown.min(max_cooldown);
+
+            self.consolidation_started_at = Some(std::time::Instant::now());
+            debug!(
+                "[emitter] LOSS recorded: losses={}, cooldown={:.0}s (capped at {:.0}s)",
+                self.consecutive_losses, actual_cooldown, max_cooldown
+            );
+        } else {
+            self.consecutive_losses = 0;
+            self.consolidation_started_at = None;
+            debug!(
+                "[emitter] WIN/BREAKEVEN recorded: consecutive losses reset (pnl={:.2})",
+                pnl
+            );
+        }
+
+        self.position = None;
+        self.state = EmitterState::Idle;
+        self.warmup_counter = 0;
+        self.started_at = std::time::Instant::now();
+    }
+
+    /// Called by the executor when a position is closed (legacy, no P&L).
+    /// Does NOT trigger consolidation - use when position closed but PNL unknown/unavailable.
     pub fn acknowledge_exit(&mut self) {
         self.position = None;
         self.state = EmitterState::Idle;
@@ -340,6 +391,27 @@ impl SignalEmitter {
                 self.config.warmup_seconds
             );
             return None;
+        }
+
+        if let Some(consolidation_start) = self.consolidation_started_at {
+            let consolidation_elapsed = consolidation_start.elapsed().as_secs();
+            let cooldown = self.config.loss_cooldown_secs as f64 * self.consecutive_losses as f64;
+            let max_cooldown = self.config.max_consolidation_secs as f64;
+            let required_cooldown = cooldown.min(max_cooldown);
+
+            if consolidation_elapsed < required_cooldown as u64 {
+                debug!(
+                    "[emitter] CONSOLIDATION: {:.0}s elapsed, {:.0}s required (losses={})",
+                    consolidation_elapsed, required_cooldown, self.consecutive_losses
+                );
+                return None;
+            } else {
+                debug!(
+                    "[emitter] CONSOLIDATION complete: {:.0}s elapsed >= {:.0}s required",
+                    consolidation_elapsed, required_cooldown
+                );
+                self.consolidation_started_at = None;
+            }
         }
 
         let dominant_side = match state.primary_signal {
@@ -409,6 +481,14 @@ impl SignalEmitter {
             our_mid_notional,
             opposing_mid_notional,
         );
+
+        if confidence < self.config.min_confidence {
+            debug!(
+                "[emitter] confidence {:.2} below threshold {:.2} - skipping entry",
+                confidence, self.config.min_confidence
+            );
+            return None;
+        }
 
         let stop_loss = self.compute_stop_loss(entry_price, dominant_side);
         let take_profit = self.compute_take_profit(entry_price, dominant_side);

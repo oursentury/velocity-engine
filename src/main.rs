@@ -56,8 +56,9 @@ use tokio::sync::{Mutex, broadcast};
 use tracing::{error, info, warn};
 
 use crate::engine::emitter::{
-    DEFAULT_EXIT_WINDOW_SECS, DEFAULT_PRIMARY_WINDOW_SECS, DEFAULT_THIN_NOTIONAL,
-    DEFAULT_WALL_IMBALANCE_MULTIPLIER, EmitterConfig, Position as EmitterPosition, SignalEmitter,
+    DEFAULT_EXIT_WINDOW_SECS, DEFAULT_LOSS_COOLDOWN_SECS, DEFAULT_MAX_CONSOLIDATION_SECS,
+    DEFAULT_PRIMARY_WINDOW_SECS, DEFAULT_THIN_NOTIONAL, DEFAULT_WALL_IMBALANCE_MULTIPLIER,
+    EmitterConfig, Position as EmitterPosition, SignalEmitter,
 };
 use crate::engine::parser::{FlowParser, ParserConfig};
 use crate::engine::types::{SignalType, StrategySignal};
@@ -85,10 +86,10 @@ const DEFAULT_BOOK_THIN_THRESHOLD: f64 = 0.5;
 const DEFAULT_BOOK_THICK_THRESHOLD: f64 = 5.0;
 
 /// Default warmup trades before first signal.
-const DEFAULT_WARMUP_TRADES: usize = 5;
+const DEFAULT_WARMUP_TRADES: usize = 500;
 
 /// Default warmup seconds before first signal.
-const DEFAULT_WARMUP_SECONDS: usize = 10;
+const DEFAULT_WARMUP_SECONDS: usize = 120;
 
 /// Default min hold seconds before exit conditions can fire.
 const DEFAULT_MIN_HOLD_SECS: usize = 30;
@@ -154,11 +155,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         warmup_trades: DEFAULT_WARMUP_TRADES,
         warmup_seconds: DEFAULT_WARMUP_SECONDS,
         min_hold_secs: DEFAULT_MIN_HOLD_SECS,
+        min_confidence: 0.80,
         thin_notional: DEFAULT_THIN_NOTIONAL,
         wall_imbalance_multiplier: DEFAULT_WALL_IMBALANCE_MULTIPLIER,
         stop_loss_pct: exec_config.risk.stop_loss_pct,
         symbol: Symbol::from(symbol.as_str()),
         exchange: Exchange::Bybit,
+        loss_cooldown_secs: DEFAULT_LOSS_COOLDOWN_SECS,
+        max_consolidation_secs: DEFAULT_MAX_CONSOLIDATION_SECS,
     };
 
     let mut parser = FlowParser::new(parser_config);
@@ -314,7 +318,14 @@ async fn process_event(
                 emitter.acknowledge_exit();
             } else {
                 match signal.signal_type {
-                    SignalType::Exit => emitter.acknowledge_exit(),
+                    SignalType::Exit => {
+                        // Get PNL for consolidation timer
+                        if let Some(pnl) = ex.take_last_trade_pnl().await {
+                            emitter.acknowledge_exit_with_pnl(pnl);
+                        } else {
+                            emitter.acknowledge_exit();
+                        }
+                    }
                     SignalType::Entry => {
                         if let Some(pos) = ex.current_position().await {
                             emitter.acknowledge_entry(EmitterPosition {
