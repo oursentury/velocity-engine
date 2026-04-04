@@ -12,26 +12,26 @@ Bybit WebSocket (SOLUSDT)
   ├─ BybitFeed (WebSocket client)
   ├─ OrderBook (local book state)
   └─ Broadcast bus (ProviderOutput events)
-               │
-       ┌────────┴────────┐
-       ▼                 ▼
-[Engine task]      [Executor task]
-       │                 │
-       ▼                 ▼
-  [Parser]          [BybitClient]
-   └─ Flow windows      └─ REST API
-   └─ (8s–180s)        └─ Order execution
-       │
-       ▼
-  [Emitter]
-   └─ Entry/Exit signals
-       │
-       ▼
-  [Executor]
-   ├─ RiskManager (daily loss limits, stop-loss)
-   ├─ PositionManager
-   ├─ AccountState
-   └─ TradeLogger → trades.jsonl
+              │
+      ┌───────┴───────┐
+      ▼               ▼
+[Engine task]    [Executor task]
+      │               │
+      ▼               ▼
+ [Parser]        [BybitClient]
+  └─ Flow windows   └─ REST API
+  └─ (5s–120s)      └─ Order execution
+      │
+      ▼
+ [Emitter]
+  └─ Entry/Exit signals
+      │
+      ▼
+ [Executor]
+  ├─ RiskManager (daily loss limits, stop-loss)
+  ├─ PositionManager
+  ├─ AccountState
+  └─ TradeLogger → trades.jsonl
 ```
 
 ## Current Configuration
@@ -45,6 +45,8 @@ Bybit WebSocket (SOLUSDT)
 | Wall imbalance multiplier | 1.2x |
 | Stop loss | 2% |
 | Min equity | 50 USDT |
+| Min confidence | 0.80 |
+| Consolidation (loss cooldown) | 5s per loss, max 120s |
 | Demo fills | Use live mid-price |
 
 ## Modules
@@ -57,7 +59,7 @@ Bybit WebSocket (SOLUSDT)
 
 ### Engine (`src/engine/`)
 
-- **Parser** (`parser.rs`) — Accumulates trades into rolling flow windows [8s, 15s, 30s, 45s, 75s, 180s]. Computes `net_imbalance`, `dominant_side`, and `buy/sell_qty` per window.
+- **Parser** (`parser.rs`) — Accumulates trades into rolling flow windows [5s, 10s, 20s, 30s, 60s, 120s]. Computes `net_imbalance`, `dominant_side`, and `buy/sell_qty` per window.
 - **Emitter** (`emitter.rs`) — Evaluates entry/exit conditions. Emits `StrategySignal` with `Entry`, `Exit`, and `ScaleIn` types.
 - **Types** (`types.rs`) — Shared signal types across engine and executor.
 
@@ -83,13 +85,29 @@ The strategy captures medium-horizon price movements caused by market orders wal
 
 1. **Dominant flow detected** — A rolling window shows persistent aggressive pressure on one side (`|net_imbalance| ≥ 0.60`).
 2. **Wall imbalance > 1.2x** — Our side mid-book notional must be 1.2x larger than opposing side.
-3. **Min hold** — At least 30 seconds must pass before exit is considered.
+3. **Confidence ≥ 0.80** — Signal confidence computed from dominance, wall ratio, and supporting windows.
+4. **Min hold** — At least 30 seconds must pass before exit is considered.
+5. **Warmup** — At least 5 trades and 20 seconds elapsed before first signal.
 
 ### Exit Conditions
 
 1. **Stop loss** — Exit if price moves 2% against position.
 2. **Break-even** — Unrealised PnL must exceed fees (0.055% taker fee).
-3. **Exit emitter** — Use same dominance check as entry on exit_window (120s). If opposing side becomes dominant → exit. If same side remains dominant → stay.
+3. **Exit emitter** — Check if opposing side becomes dominant on primary (largest) window with ≥2 windows confirming the flip.
+
+### Consolidation Matrix
+
+After a losing trade, the bot stays out for a cooldown period:
+
+| Consecutive Losses | Cooldown |
+|--------------------|----------|
+| 1 | 5s |
+| 2 | 10s |
+| 3 | 15s |
+| 4 | 20s |
+| 5+ | 120s (capped) |
+
+A winning trade resets the consecutive loss counter to 0.
 
 Additionally:
 - **Equity circuit breaker** — Force close if equity < 50 USDT
@@ -98,12 +116,11 @@ Additionally:
 
 | Window | Purpose |
 |--------|---------|
-| 8s | Ultra-short burst detection |
-| 15s | Short-term momentum |
+| 5s | Ultra-short burst detection |
+| 10s | Short-term momentum |
 | 30s | Primary entry trigger |
-| 45s | Medium confirmation |
-| 75s | Persistence confirmation |
-| 180s | Trend context / stale filter |
+| 60s | Medium confirmation |
+| 120s | Exit momentum / trend context |
 
 ## Configuration
 
@@ -192,10 +209,11 @@ Sessions are written to `<log_dir>/sessions.jsonl`:
 - **Division by zero guard** — `break_even_price()` handles zero qty
 - **Exit side validation** — Logs warning if same-side fill detected during exit
 - **Emitter reset on failure** — Any failed signal resets emitter to prevent stuck state
+- **Consolidation matrix** — Avoids choppy markets after consecutive losses
+- **Min confidence filter** — Only enters trades with ≥0.80 confidence
 
 ## Known Limitations
 
-- Exit requires BOTH wall_flipped AND momentum_lost (AND logic) — may delay exits in volatile markets
 - Demo mode uses simulated fills; real execution may differ
 - No retry logic for transient API failures
 - No multi-symbol support
