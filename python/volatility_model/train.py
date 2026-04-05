@@ -4,18 +4,19 @@ Predicts if next 1-2 hours will have high volatility/range.
 Uses PyTorch for deep learning.
 """
 
+import os
+import pickle
+import warnings
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+import requests
 import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader, TensorDataset
-import pandas as pd
-import numpy as np
-from datetime import datetime, timedelta
-import requests
-import os
-import pickle
-from typing import List, Tuple, Dict
-import warnings
 
 warnings.filterwarnings("ignore")
 
@@ -28,9 +29,9 @@ INTERVAL = "15"  # 15min candles for granular data
 VOLATILITY_THRESHOLD_PCT = 2.0  # 2% range = high volatility
 LOOKAHEAD_HOURS = 2
 TRAIN_START_DATE = "2024-01-01"
-MODEL_PATH = "model_weights.pt"
-SCALER_PATH = "scaler.pkl"
-FEATURE_CONFIG_PATH = "feature_config.pkl"
+MODEL_PATH = "sol_model_weights.pt"
+SCALER_PATH = "sol_scaler.pkl"
+FEATURE_CONFIG_PATH = "sol_feature_config.pkl"
 
 # Hyperparameters
 HIDDEN_DIM = 128
@@ -47,7 +48,9 @@ EARLY_STOP_PATIENCE = 10
 def fetch_candles(
     symbol: str, interval: str, start_time: str, limit: int = 200
 ) -> List[Dict]:
-    """Fetch historical candles from Bybit."""
+    """Fetch historical candles from Bybit with retry logic."""
+    import time
+
     url = f"{BYBIT_API_URL}/v5/market/kline"
     params = {
         "category": "linear",
@@ -57,14 +60,34 @@ def fetch_candles(
         "limit": limit,
     }
 
-    response = requests.get(url, params=params, timeout=30)
-    data = response.json()
+    # Retry logic for rate limiting
+    max_retries = 3
+    for attempt in range(max_retries):
+        try:
+            # Rate limiting: sleep before request
+            time.sleep(0.2 + attempt * 0.5)  # 200ms, 700ms, 1200ms
 
-    if data.get("retCode") != 0:
-        raise Exception(f"API Error: {data.get('retMsg')}")
+            response = requests.get(url, params=params, timeout=30)
+            data = response.json()
 
-    candles = data["result"]["list"]
-    return candles
+            if data.get("retCode") == 0:
+                return data["result"]["list"]
+            elif "rate limit" in data.get("retMsg", "").lower():
+                # Rate limited - retry with backoff
+                print(f"Rate limited, retrying ({attempt + 1}/{max_retries})...")
+                time.sleep(2**attempt)  # 1s, 2s, 4s
+                continue
+            else:
+                raise Exception(f"API Error: {data.get('retMsg')}")
+
+        except requests.exceptions.RequestException as e:
+            if attempt < max_retries - 1:
+                print(f"Request failed: {e}, retrying...")
+                time.sleep(2**attempt)
+                continue
+            raise
+
+    raise Exception("Max retries exceeded for rate limiting")
 
 
 def fetch_recent_candles(
@@ -86,11 +109,9 @@ def fetch_recent_candles(
             minutes=15
         )
 
-    # Convert to DataFrame
-    df = pd.DataFrame(
-        all_candles,
-        columns=["timestamp", "open", "high", "low", "close", "volume", "turnover"],
-    )
+    # Convert to DataFrame (pandas infers columns from data structure)
+    df = pd.DataFrame(all_candles)
+    df.columns = ["timestamp", "open", "high", "low", "close", "volume", "turnover"]
 
     # Convert types
     for col in ["open", "high", "low", "close", "volume", "turnover"]:
@@ -226,15 +247,20 @@ class VolatilityModel:
 
     def __init__(self, feature_columns: List[str]):
         self.feature_columns = feature_columns
-        self.model = None
-        self.scaler = None
+        self.model: Optional[nn.Module] = None
+        self.scaler: Optional[Any] = None
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     def save(self, model_path: str = MODEL_PATH, scaler_path: str = SCALER_PATH):
         """Save model weights and scaler."""
-        torch.save(self.model.state_dict(), model_path)
-        with open(scaler_path, "wb") as f:
-            pickle.dump(self.scaler, f)
+        if self.model is not None:
+            torch.save(self.model.state_dict(), model_path)
+        else:
+            print("Warning: Model is None, skipping save")
+
+        if self.scaler is not None:
+            with open(scaler_path, "wb") as f:
+                pickle.dump(self.scaler, f)
 
         # Save feature config
         with open(FEATURE_CONFIG_PATH, "wb") as f:
@@ -244,8 +270,10 @@ class VolatilityModel:
 
     def load(self, model_path: str = MODEL_PATH, scaler_path: str = SCALER_PATH):
         """Load model weights and scaler."""
-        self.model.load_state_dict(torch.load(model_path, map_location=self.device))
-        self.model.eval()
+        state_dict = torch.load(model_path, map_location=self.device, weights_only=True)
+        if state_dict is not None and self.model is not None:
+            self.model.load_state_dict(state_dict)
+            self.model.eval()
 
         with open(scaler_path, "rb") as f:
             self.scaler = pickle.load(f)
@@ -258,6 +286,9 @@ class VolatilityModel:
         Returns:
             Tuple of (probability_high_volatility, confidence)
         """
+        if self.scaler is None or self.model is None:
+            return 0.5, 0.0
+
         # Scale
         features_scaled = self.scaler.transform(features)
 
@@ -284,7 +315,9 @@ def train_model(
     df = df.dropna(subset=feature_columns + ["label"]).reset_index(drop=True)
 
     print(f"Training samples: {len(df)}")
-    print(f"Positive class ratio: {df['label'].mean():.2%}")
+    label_array = df["label"].values.astype(np.float64)
+    pos_ratio = label_array.mean()
+    print(f"Positive class ratio: {pos_ratio:.2%}")
 
     # Prepare data
     X = df[feature_columns].values
@@ -317,9 +350,14 @@ def train_model(
 
     # Loss and optimizer
     # Use weighted loss for imbalanced classes
-    pos_weight = torch.tensor([(len(y_train) - y_train.sum()) / y_train.sum()]).to(
-        device
-    )
+    y_train_np = np.array(y_train, dtype=np.float64)
+    pos_count = y_train_np.sum()
+    neg_count = len(y_train_np) - pos_count
+    if pos_count > 0:
+        pos_weight_val = neg_count / pos_count
+    else:
+        pos_weight_val = 1.0
+    pos_weight = torch.tensor([pos_weight_val], device=device)
     criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
     optimizer = optim.Adam(model.parameters(), lr=LEARNING_RATE)
     scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=5, factor=0.5)
@@ -375,7 +413,14 @@ def train_model(
                 break
 
     # Load best model
-    model.load_state_dict(torch.load(save_path, map_location=device))
+    try:
+        state_dict = torch.load(save_path, map_location=device, weights_only=True)
+        if state_dict is not None:
+            model.load_state_dict(state_dict)
+            print("Loaded best model weights")
+    except Exception as e:
+        print(f"Warning: Could not load best model weights: {e}")
+        # Keep the current model state (best weights already saved during training)
 
     return model, scaler
 

@@ -695,13 +695,13 @@ impl SignalEmitter {
         // Check if OPPOSITE side is dominant on the PRIMARY (largest) window
         if let Some(primary) = dominant_windows.iter().max_by_key(|w| w.duration_secs) {
             if primary.dominant_side == Some(position.side.opposite()) {
-                // Require at least 4 windows to confirm the flip
+                // Require at least 5 windows to confirm the flip
                 let opposing_count = dominant_windows
                     .iter()
                     .filter(|w| w.dominant_side == Some(position.side.opposite()))
                     .count();
 
-                if opposing_count >= 4 {
+                if opposing_count >= 5 {
                     debug!(
                         "[emitter] exit: opposing side {} dominant on {}s (primary), {} windows confirming",
                         primary.dominant_side.unwrap().debug_name(),

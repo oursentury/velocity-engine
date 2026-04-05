@@ -83,9 +83,9 @@ const BYBIT_API_TESTNET: &str = "https://api-demo.bybit.com";
 /// Receive-window in milliseconds.
 ///
 /// Bybit rejects requests whose server-side timestamp differs from
-/// `X-BAPI-TIMESTAMP` by more than this value.  5000 ms is the
-/// recommended value for a co-located or low-latency connection.
-const RECV_WINDOW: u64 = 5000;
+/// `X-BAPI-TIMESTAMP` by more than this value.  10000 ms provides
+/// tolerance for network latency and clock drift.
+const RECV_WINDOW: u64 = 10000;
 
 // ────────────────────────────────────────────────────────────────
 //  BybitClient

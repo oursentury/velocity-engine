@@ -3,20 +3,22 @@ Volatility Observer Model Inference
 Predicts volatility confidence for upcoming hours.
 """
 
-import torch
-import torch.nn as nn
-import numpy as np
-import pandas as pd
 import pickle
 import sys
 from datetime import datetime, timedelta
+from typing import List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
 import requests
-from typing import List, Tuple, Optional
+import torch
+import torch.nn as nn
+from sklearn.preprocessing import StandardScaler
 
 # Paths (relative to python folder)
-MODEL_PATH = "volatility_model/model_weights.pt"
-SCALER_PATH = "volatility_model/scaler.pkl"
-FEATURE_CONFIG_PATH = "volatility_model/feature_config.pkl"
+MODEL_PATH = "volatility_model/sol_model_weights.pt"
+SCALER_PATH = "volatility_model/sol_scaler.pkl"
+FEATURE_CONFIG_PATH = "volatility_model/sol_feature_config.pkl"
 
 # API
 BYBIT_API_URL = "https://api.bybit.com"
@@ -105,11 +107,9 @@ def fetch_latest_candles(hours_back: int = 48) -> pd.DataFrame:
         all_candles.extend(candles)
         start_time = int(candles[-1][0]) + 15000
 
-    # Convert to DataFrame
-    df = pd.DataFrame(
-        all_candles,
-        columns=["timestamp", "open", "high", "low", "close", "volume", "turnover"],
-    )
+    # Convert to DataFrame (pandas infers columns from data structure)
+    df = pd.DataFrame(all_candles)
+    df.columns = ["timestamp", "open", "high", "low", "close", "volume", "turnover"]
 
     for col in ["open", "high", "low", "close", "volume", "turnover"]:
         df[col] = df[col].astype(float)
@@ -182,11 +182,19 @@ class VolatilityObserver:
             self.scaler = pickle.load(f)
 
         # Load model
-        self.model = VolatilityPredictor(len(self.feature_columns)).to(self.device)
-        self.model.load_state_dict(torch.load(model_path, map_location=self.device))
-        self.model.eval()
+        try:
+            self.model = VolatilityPredictor(len(self.feature_columns)).to(self.device)
+            state_dict = torch.load(
+                model_path, map_location=self.device, weights_only=True
+            )
+            self.model.load_state_dict(state_dict)
+            self.model.eval()
+            print(f"VolatilityObserver loaded on {self.device}")
+        except Exception as e:
+            print(f"Failed to load model: {e}", file=sys.stderr)
+            self.model = None
+            return False
 
-        print(f"VolatilityObserver loaded on {self.device}")
         return True
 
     def predict(self) -> Tuple[float, float]:
@@ -197,7 +205,7 @@ class VolatilityObserver:
             - probability: 0-1, chance of high volatility
             - confidence: 0-1, how sure the model is
         """
-        if self.model is None:
+        if self.model is None or self.scaler is None:
             return 0.5, 0.0
 
         # Fetch latest data
@@ -213,9 +221,13 @@ class VolatilityObserver:
         features = np.nan_to_num(features, nan=0.0)
 
         # Scale
+        if self.scaler is None:
+            return 0.5, 0.0
         features_scaled = self.scaler.transform(features)
 
         # Predict
+        if self.model is None:
+            return 0.5, 0.0
         x = torch.FloatTensor(features_scaled).to(self.device)
         with torch.no_grad():
             logits = self.model(x)
