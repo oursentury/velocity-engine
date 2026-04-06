@@ -47,12 +47,14 @@ mod engine;
 mod executor;
 mod provider;
 
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::signal::ctrl_c;
 use tokio::sync::{Mutex, broadcast};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::engine::emitter::{
     DEFAULT_EXIT_WINDOW_SECS, DEFAULT_LOSS_COOLDOWN_SECS, DEFAULT_MAX_CONSOLIDATION_SECS,
@@ -67,6 +69,217 @@ use crate::provider::providerengine::{ProviderOutput, initialize};
 use crate::provider::providertypes::{
     Exchange, MarketEvent, StreamTopic, SubscriptionRequest, Symbol,
 };
+
+/// Volatility observer: uses async Python subprocess for non-blocking predictions
+struct VolatilityObserver {
+    child: Option<tokio::process::Child>,
+    last_result: Option<(bool, f64, f64)>,
+    last_prediction_time: std::time::Instant,
+    check_interval_secs: u64,
+    initialized: bool,
+    wrapper_path: std::path::PathBuf,
+}
+
+impl VolatilityObserver {
+    fn new(manifest_dir: &std::path::Path) -> Self {
+        let wrapper_path = manifest_dir.join("python/volatility_model/wrapper.py");
+        Self {
+            child: None,
+            last_result: None,
+            last_prediction_time: std::time::Instant::now(),
+            check_interval_secs: 300,
+            initialized: false,
+            wrapper_path,
+        }
+    }
+
+    /// Initialize the Python process eagerly (call at startup)
+    async fn init(&mut self) {
+        info!("[volatility] initializing Python process...");
+        let started = std::time::Instant::now();
+        self.initialized = self.ensure_child().await;
+        if self.initialized {
+            info!("[volatility] ready after {:?}", started.elapsed());
+        } else {
+            warn!("[volatility] failed to initialize");
+        }
+    }
+
+    async fn ensure_child(&mut self) -> bool {
+        if self.child.is_some() {
+            info!("[volatility] child already exists");
+            return true;
+        }
+
+        info!("[volatility] spawning Python process (async)...");
+        let mut child = tokio::process::Command::new("python")
+            .arg("-u")
+            .arg(&self.wrapper_path)
+            .current_dir(std::env::current_dir().unwrap_or_default())
+            .env("PYTHONPATH", self.wrapper_path.parent().unwrap_or(&std::path::PathBuf::from(".")).to_string_lossy().as_ref())
+            .env("PYTHONUNBUFFERED", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .ok();
+
+        if let Some(ref mut child) = child {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            
+            // Wait for READY signal (model loaded and initialized)
+            let mut reader = tokio::io::BufReader::new(child.stdout.as_mut().unwrap());
+            let mut line = String::new();
+
+            // 60s timeout for initial load (includes candle fetch)
+            let timeout = tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                reader.read_line(&mut line),
+            )
+            .await;
+
+            match timeout {
+                Ok(Ok(bytes)) if bytes > 0 => {
+                    let trimmed = line.trim();
+                    debug!("[volatility] read from python: {:?}", trimmed);
+                    if trimmed != "READY" {
+                        warn!("[volatility] unexpected init response: {}", trimmed);
+                        return false;
+                    }
+                    info!("[volatility] Python process ready");
+                }
+                Ok(Ok(_)) => {
+                    warn!("[volatility] empty init response");
+                    return false;
+                }
+                Ok(Err(e)) => {
+                    warn!("[volatility] init read error: {}", e);
+                    return false;
+                }
+                Err(_) => {
+                    warn!("[volatility] init timeout (>60s)");
+                    return false;
+                }
+            }
+
+            // Now get initial prediction
+            if let Err(e) = child.stdin.as_mut().unwrap().write_all(b"predict\n").await {
+                warn!("[volatility] failed initial write: {}", e);
+                return false;
+            }
+            if let Err(e) = child.stdin.as_mut().unwrap().flush().await {
+                warn!("[volatility] failed initial flush: {}", e);
+                return false;
+            }
+
+            let mut line = String::new();
+            let timeout = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                reader.read_line(&mut line),
+            )
+            .await;
+
+            match timeout {
+                Ok(Ok(bytes)) if bytes > 0 => {
+                    let parts: Vec<&str> = line.trim().split(',').collect();
+                    if parts.len() == 2 {
+                        if let (Ok(prob), Ok(conf)) =
+                            (parts[0].parse::<f64>(), parts[1].parse::<f64>())
+                        {
+                            let should_block = prob < 0.5 && conf >= 0.7;
+                            self.last_result = Some((should_block, prob, conf));
+                            info!(
+                                "[volatility] initial pred: prob={:.2} conf={:.2} -> block={}",
+                                prob, conf, should_block
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    warn!("[volatility] failed to read initial prediction");
+                }
+            }
+        }
+
+        self.child = child;
+        self.initialized = self.child.is_some();
+        self.initialized
+    }
+
+    async fn should_block_trades(&mut self) -> bool {
+        if !self.initialized {
+            debug!("[volatility] not initialized, allowing trades");
+            return false;
+        }
+
+        if self.last_prediction_time.elapsed().as_secs() > self.check_interval_secs {
+            debug!("[volatility] need refresh, calling refresh_prediction");
+            self.refresh_prediction().await;
+        } else {
+            debug!("[volatility] using cached prediction");
+        }
+
+        if let Some((should_block, prob, conf)) = self.last_result {
+            if should_block {
+                info!("[volatility] BLOCKING - prob={:.2} conf={:.2}", prob, conf);
+            } else {
+                debug!("[volatility] allowing - prob={:.2} conf={:.2}", prob, conf);
+            }
+            return should_block;
+        }
+
+        debug!("[volatility] no prediction yet, defaulting to allow");
+        false
+    }
+
+    async fn refresh_prediction(&mut self) {
+        self.last_prediction_time = std::time::Instant::now();
+
+        if let Some(ref mut child) = self.child {
+            use tokio::io::AsyncWriteExt;
+            if let Err(e) = child.stdin.as_mut().unwrap().write_all(b"predict\n").await {
+                warn!("[volatility] failed to write to python: {}", e);
+                return;
+            }
+            if let Err(e) = child.stdin.as_mut().unwrap().flush().await {
+                warn!("[volatility] failed to flush: {}", e);
+                return;
+            }
+
+            use tokio::io::AsyncBufReadExt;
+            let mut reader = tokio::io::BufReader::new(child.stdout.as_mut().unwrap());
+            let mut line = String::new();
+            if let Ok(bytes) = reader.read_line(&mut line).await {
+                if bytes > 0 {
+                    let parts: Vec<&str> = line.trim().split(',').collect();
+                    if parts.len() == 2 {
+                        if let (Ok(prob), Ok(conf)) =
+                            (parts[0].parse::<f64>(), parts[1].parse::<f64>())
+                        {
+                            let should_block = prob < 0.5 && conf >= 0.7;
+                            self.last_result = Some((should_block, prob, conf));
+                            info!(
+                                "[volatility] pred: prob={:.2} conf={:.2} -> block={}",
+                                prob, conf, should_block
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+            warn!("[volatility] failed to read prediction");
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        if let Some(ref mut child) = self.child {
+            use tokio::io::AsyncWriteExt;
+            let _ = child.stdin.as_mut().unwrap().write_all(b"quit\n").await;
+            let _ = child.stdin.as_mut().unwrap().flush().await;
+            let _ = child.wait().await;
+        }
+    }
+}
 
 /// Default number of book levels for liquidity inspection.
 const DEFAULT_LIQUIDITY_LEVELS: usize = 20;
@@ -173,8 +386,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut parser = FlowParser::new(parser_config);
     let mut emitter = SignalEmitter::new(emitter_config);
+    info!("[main] initializing volatility observer...");
+    let mut volatility_observer = VolatilityObserver::new(&manifest_dir);
+    volatility_observer.init().await;
+    info!("[main] volatility observer ready");
 
     // ── Executor setup ────────────────────────────────────────────
+    info!("[main] initializing executor...");
     let (executor, sync_event_rx): (Option<Arc<Mutex<Executor>>>, _) =
         match Executor::new(exec_config.clone()).await {
             Ok(ex) => {
@@ -248,8 +466,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // ── Main loop ────────────────────────────────────────────────
+    info!("[main] about to subscribe to provider...");
     let mut engine_rx = provider.subscribe();
     let mut sync_event_rx = sync_event_rx;
+    info!("[main] subscribed, entering main loop...");
 
     info!("[main] engine and executor ready — watching for signals (Ctrl+C to exit)");
 
@@ -258,7 +478,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             output = engine_rx.recv() => {
                 match output {
             Ok(data) => {
-                process_event(&data, &mut parser, &mut emitter, &executor).await;
+                process_event(&data, &mut parser, &mut emitter, &mut volatility_observer, &executor).await;
 
                 // Update reference price for demo mode fills
                 if let Some(ref book) = data.book {
@@ -317,6 +537,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ex.shutdown();
         ex.flush().await;
     }
+    volatility_observer.shutdown().await;
     provider.shutdown();
     info!("[main] shutdown complete");
     Ok(())
@@ -326,6 +547,7 @@ async fn process_event(
     output: &ProviderOutput,
     parser: &mut FlowParser,
     emitter: &mut SignalEmitter,
+    volatility_observer: &mut VolatilityObserver,
     executor: &Option<Arc<Mutex<Executor>>>,
 ) {
     // Handle feed reconnection - mark parser stale
@@ -341,7 +563,17 @@ async fn process_event(
 
     parser.update(output);
 
+    // Check volatility filter - block trades when low vol predicted
+    if volatility_observer.should_block_trades().await {
+        // Skip signal evaluation - volatility filter is blocking
+        return;
+    }
+
     if let Some(signal) = emitter.evaluate(parser.state(), parser.config()) {
+        info!(
+            "[main] SIGNAL: {:?} side={:?} reason={:?}",
+            signal.signal_type, signal.side, signal.reason
+        );
         handle_signal(&signal);
 
         if let Some(exec) = executor {

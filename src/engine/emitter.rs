@@ -59,7 +59,7 @@
 use crate::engine::parser::{ParsedState, ParserConfig, WindowStats};
 use crate::engine::types::{ExitReason, SignalType, StrategySignal};
 use crate::provider::providertypes::{Price, Qty, Side, Symbol};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 /// Default number of book levels to inspect for liquidity thinness.
 pub const DEFAULT_LIQUIDITY_LEVELS: usize = 5;
@@ -279,6 +279,8 @@ pub struct SignalEmitter {
     consecutive_losses: u32,
     /// Set to `true` after the first entry. Skips warmup on subsequent trades.
     has_traded: bool,
+    /// Set to `true` after warmup period completes
+    warmup_done: bool,
 }
 
 impl SignalEmitter {
@@ -293,6 +295,7 @@ impl SignalEmitter {
             consolidation_started_at: None,
             consecutive_losses: 0,
             has_traded: false,
+            warmup_done: false,
         }
     }
 
@@ -428,23 +431,27 @@ impl SignalEmitter {
             return None;
         }
 
-        // Only enforce warmup on the very first trade of the session.
-        // After the first entry, skip warmup to avoid dead zones between trades.
-        if !self.has_traded {
+        // Warmup check - only enforce on the very first trade of the session
+        if !self.warmup_done {
             self.warmup_counter += 1;
             let elapsed_secs = self.started_at.elapsed().as_secs() as usize;
             if self.warmup_counter < self.config.warmup_trades
                 || elapsed_secs < self.config.warmup_seconds
             {
-                debug!(
-                    "[emitter] warmup: trades={}/{} elapsed={}/{}s",
-                    self.warmup_counter,
-                    self.config.warmup_trades,
-                    elapsed_secs,
-                    self.config.warmup_seconds
-                );
+                if self.warmup_counter == 1 && elapsed_secs < 5 {
+                    info!(
+                        "[emitter] warmup: trades={}/{} elapsed={}/{}s",
+                        self.warmup_counter,
+                        self.config.warmup_trades,
+                        elapsed_secs,
+                        self.config.warmup_seconds
+                    );
+                }
                 return None;
             }
+            // Mark warmup as done to skip this block entirely
+            self.warmup_done = true;
+            debug!("[emitter] warmup complete");
         }
 
         if let Some(consolidation_start) = self.consolidation_started_at {
@@ -701,7 +708,7 @@ impl SignalEmitter {
                     .filter(|w| w.dominant_side == Some(position.side.opposite()))
                     .count();
 
-                if opposing_count >= 5 {
+                if opposing_count == 6 {
                     debug!(
                         "[emitter] exit: opposing side {} dominant on {}s (primary), {} windows confirming",
                         primary.dominant_side.unwrap().debug_name(),

@@ -20,11 +20,14 @@ Bybit WebSocket (SOLUSDT)
       ▼               ▼
  [Parser]        [BybitClient]
   └─ Flow windows   └─ REST API
-  └─ (5s–120s)      └─ Order execution
+  └─ (5s–120s)     └─ Order execution
       │
       ▼
  [Emitter]
   └─ Entry/Exit signals
+      │
+      ▼
+[Volatility Filter] ─── Python ML model
       │
       ▼
  [Executor]
@@ -56,6 +59,7 @@ Bybit WebSocket (SOLUSDT)
 | Provider | `src/provider/` | WebSocket feeds, order book state, bus distribution |
 | Engine | `src/engine/` | Parsing, signal generation, strategy logic |
 | Executor | `src/executor/` | Order execution, risk management, trade logging |
+| Volatility | `python/volatility_model/` | ML model for volatility filtering |
 
 ### Engine (`src/engine/`)
 
@@ -71,9 +75,16 @@ Bybit WebSocket (SOLUSDT)
 - **risk.rs** — Circuit breaker with daily loss limits, max daily trades, min equity, and per-trade stop loss (2% default).
 - **logger.rs** — Writes completed trades to `trades.jsonl` in JSON-lines format.
 
-### Observer (`src/observer/`)
+### Volatility Observer (`src/main.rs` - VolatilityObserver)
 
-Placeholder for the ML component. Currently disabled.
+ML-based volatility filter using an async Python subprocess. Predicts whether the next hour will have high or low volatility using a logistic regression model trained on SOLUSDT 15-min candles.
+
+**Blocking logic**: `probability < 0.5` AND `confidence >= 0.7` → block trades
+
+**Integration**:
+- Python process spawns lazily on first market event (non-blocking startup)
+- Async I/O using tokio process management
+- Model artifacts in `python/volatility_model/`
 
 ## Strategy: Liquidity Walking
 
@@ -147,7 +158,7 @@ pub struct ExecutorConfig {
     pub api_secret: String,             // from .env
     pub risk: RiskConfig,                // daily loss limits, stop-loss
     pub log_dir: String,                 // output directory
-    pub observer_enabled: bool,          // ML toggle (disabled)
+    pub observer_enabled: bool,          // ML volatility filter (enabled)
     pub max_order_qty: Qty,              // max order size
     pub default_qty: Qty,                 // fallback order size
     pub sync_interval_secs: u64,         // position sync interval (5s)

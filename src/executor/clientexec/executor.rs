@@ -331,7 +331,9 @@ impl Executor {
                 acc_guard.unrealised_pnl = unrealised_pnl;
                 drop(acc_guard);
 
-                if equity < min_equity && equity != 0.0 {
+                // Only check equity circuit breaker when we have a valid balance
+                // If balance is 0 and we have unrealised pnl, equity could be misleading
+                if balance > 0.0 && equity < min_equity {
                     warn!(
                         "[executor] equity circuit breaker: equity={:.2} < min_equity={:.2}",
                         equity, min_equity

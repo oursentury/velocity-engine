@@ -17,6 +17,8 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader, TensorDataset
+from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
+from sklearn.model_selection import cross_val_predict
 
 warnings.filterwarnings("ignore")
 
@@ -26,20 +28,22 @@ warnings.filterwarnings("ignore")
 BYBIT_API_URL = "https://api.bybit.com"
 SYMBOL = "SOLUSDT"
 INTERVAL = "15"  # 15min candles for granular data
-VOLATILITY_THRESHOLD_PCT = 2.0  # 2% range = high volatility
-LOOKAHEAD_HOURS = 2
+VOLATILITY_THRESHOLD_PCT = 1.5  # 1.5% range = high volatility
+LOOKAHEAD_HOURS = 1  # Predict next 1 hour instead of 2
 TRAIN_START_DATE = "2024-01-01"
 MODEL_PATH = "sol_model_weights.pt"
 SCALER_PATH = "sol_scaler.pkl"
 FEATURE_CONFIG_PATH = "sol_feature_config.pkl"
+DATA_CACHE_PATH = "sol_candles.csv"  # Cache fetched candles
 
 # Hyperparameters
-HIDDEN_DIM = 128
-DROPOUT = 0.3
-LEARNING_RATE = 0.001
-BATCH_SIZE = 64
-EPOCHS = 100
-EARLY_STOP_PATIENCE = 10
+HIDDEN_DIM = 256
+DROPOUT = 0.4  # Increased for more regularization
+LEARNING_RATE = 0.0005
+BATCH_SIZE = 32
+EPOCHS = 200
+EARLY_STOP_PATIENCE = 200
+WEIGHT_DECAY = 0.01  # L2 regularization
 
 
 # ============================================================
@@ -91,38 +95,75 @@ def fetch_candles(
 
 
 def fetch_recent_candles(
-    symbol: str = SYMBOL, interval: str = INTERVAL, hours_back: int = 168
+    symbol: str = SYMBOL,
+    interval: str = INTERVAL,
+    hours_back: int = 168,
+    use_cache: bool = True,
 ) -> pd.DataFrame:
-    """Fetch last N hours of candles."""
-    start_time = datetime.now() - timedelta(hours=hours_back)
-    all_candles = []
+    """Fetch last N hours of candles. Uses cache if available."""
+    import os
 
-    while start_time < datetime.now():
+    cache_file = f"{symbol}_{interval}_{hours_back}h.csv"
+
+    # Try loading from cache
+    if use_cache and os.path.exists(cache_file):
+        print(f"  Loading cached data from {cache_file}")
+        df = pd.read_csv(cache_file)
+        # Convert timestamp back to datetime
+        df["timestamp"] = pd.to_datetime(df["timestamp"])
+        print(f"  Loaded {len(df)} candles from cache")
+        return df
+
+    # Fetch from API
+    end_time = datetime.now()
+    start_time = end_time - timedelta(hours=hours_back)
+    all_candles = []
+    request_count = 0
+    max_candles = hours_back * 4  # 4 candles per hour (15-min intervals)
+
+    while start_time < end_time and len(all_candles) < max_candles:
         candles = fetch_candles(symbol, interval, start_time.isoformat(), 200)
         if not candles:
             break
 
         all_candles.extend(candles)
+        request_count += 1
+
+        # Progress logging every 10 requests
+        if request_count % 10 == 0:
+            print(
+                f"  Fetched {len(all_candles)}/{max_candles} candles ({request_count} requests)..."
+            )
 
         # Move start time forward
         start_time = datetime.fromtimestamp(int(candles[-1][0]) / 1000) + timedelta(
             minutes=15
         )
 
+    print(
+        f"  Total: {len(all_candles)} candles in {request_count} requests (target: {max_candles})"
+    )
+
     # Convert to DataFrame (pandas infers columns from data structure)
     df = pd.DataFrame(all_candles)
     df.columns = ["timestamp", "open", "high", "low", "close", "volume", "turnover"]
 
-    # Convert types
+    # Convert types - handle large timestamps safely
     for col in ["open", "high", "low", "close", "volume", "turnover"]:
         df[col] = df[col].astype(float)
 
-    df["timestamp"] = pd.to_datetime(df["timestamp"].astype(int), unit="ms")
+    # Safe timestamp conversion - use pd.to_numeric first to avoid overflow
+    df["timestamp"] = pd.to_numeric(df["timestamp"], errors="coerce")
+    df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", errors="coerce")
     df = (
         df.drop_duplicates(subset=["timestamp"])
         .sort_values("timestamp")
         .reset_index(drop=True)
     )
+
+    # Save to cache
+    print(f"  Saving {len(df)} candles to cache: {cache_file}")
+    df.to_csv(cache_file, index=False)
 
     return df
 
@@ -139,12 +180,26 @@ def create_features(df: pd.DataFrame) -> pd.DataFrame:
     df["day_of_week"] = df["timestamp"].dt.dayofweek
     df["day_of_month"] = df["timestamp"].dt.day
     df["week_of_year"] = df["timestamp"].dt.isocalendar().week
+    df["month"] = df["timestamp"].dt.month
 
     # Cyclical encoding for time features
     df["hour_sin"] = np.sin(2 * np.pi * df["hour"] / 24)
     df["hour_cos"] = np.cos(2 * np.pi * df["hour"] / 24)
     df["dow_sin"] = np.sin(2 * np.pi * df["day_of_week"] / 7)
     df["dow_cos"] = np.cos(2 * np.pi * df["day_of_week"] / 7)
+    df["dom_sin"] = np.sin(2 * np.pi * df["day_of_month"] / 31)
+    df["dom_cos"] = np.cos(2 * np.pi * df["day_of_month"] / 31)
+    df["woy_sin"] = np.sin(2 * np.pi * df["week_of_year"] / 52)
+    df["woy_cos"] = np.cos(2 * np.pi * df["week_of_year"] / 52)
+    df["month_sin"] = np.sin(2 * np.pi * df["month"] / 12)
+    df["month_cos"] = np.cos(2 * np.pi * df["month"] / 12)
+
+    # Time-based flags
+    df["is_weekend"] = (df["day_of_week"] >= 5).astype(int)
+    df["is_month_start"] = (df["day_of_month"] <= 5).astype(int)
+    df["is_month_end"] = (df["day_of_month"] >= 25).astype(int)
+    df["is_friday"] = (df["day_of_week"] == 4).astype(int)
+    df["is_monday"] = (df["day_of_week"] == 0).astype(int)
 
     # === PRICE FEATURES ===
     # Returns
@@ -188,6 +243,84 @@ def create_features(df: pd.DataFrame) -> pd.DataFrame:
         (df[["open", "close"]].min(axis=1) - df["low"]) / df["close"] * 100
     )
 
+    # === NEW FEATURES ===
+    # Rolling returns
+    df["returns_8"] = df["close"].pct_change(8)
+    df["returns_std"] = df["returns"].rolling(8).std()
+
+    # ATR (Average True Range) - more robust volatility measure
+    tr1 = df["high"] - df["low"]
+    tr2 = abs(df["high"] - df["close"].shift(1))
+    tr3 = abs(df["low"] - df["close"].shift(1))
+    df["tr"] = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+    df["atr"] = df["tr"].rolling(8).mean()
+    df["atr_pct"] = df["atr"] / df["close"] * 100
+
+    # Volume volatility
+    df["volume_std"] = df["volume"].rolling(8).std()
+
+    # Price position
+    df["high_low_ratio"] = df["high"] / df["low"]
+    df["close_position"] = (df["close"] - df["low"]) / (df["high"] - df["low"] + 1e-10)
+
+    # === NEW FEATURES FOR PREDICTING BIG MOVES ===
+
+    # Volume spike detection - sudden volume increases often precede big moves
+    df["volume_std_16"] = df["volume"].rolling(16).std()
+    df["volume_zscore"] = (df["volume"] - df["volume_ma_8"]) / (
+        df["volume_std_16"] + 1e-10
+    )
+    df["volume_spike"] = (df["volume_ratio"] > 2.0).astype(int)
+
+    # Consecutive direction - momentum building
+    df["up_candle"] = (df["close"] > df["open"]).astype(int)
+    df["down_candle"] = (df["close"] < df["open"]).astype(int)
+    df["consecutive_up"] = df["up_candle"].rolling(4).sum()
+    df["consecutive_down"] = df["down_candle"].rolling(4).sum()
+
+    # Range expansion - volatility increasing
+    df["range_4_ma"] = df["range"].rolling(4).mean()
+    df["range_16_ma"] = df["range"].rolling(16).mean()
+    df["range_expansion"] = df["range_4_ma"] / (df["range_16_ma"] + 1e-10)
+
+    # RSI-like momentum (simplified)
+    df["gain"] = df["close"].diff().clip(lower=0)
+    df["loss"] = (-df["close"].diff()).clip(lower=0)
+    df["avg_gain"] = df["gain"].rolling(8).mean()
+    df["avg_loss"] = df["loss"].rolling(8).mean()
+    df["rs"] = df["avg_gain"] / (df["avg_loss"] + 1e-10)
+    df["rsi"] = 100 - (100 / (1 + df["rs"]))
+
+    # Bollinger position - price relative to bands
+    df["sma_16"] = df["close"].rolling(16).mean()
+    df["std_16"] = df["close"].rolling(16).std()
+    df["upper_band"] = df["sma_16"] + 2 * df["std_16"]
+    df["lower_band"] = df["sma_16"] - 2 * df["std_16"]
+    df["bollinger_position"] = (df["close"] - df["lower_band"]) / (
+        df["upper_band"] - df["lower_band"] + 1e-10
+    )
+
+    # ATR ratio - current ATR vs historical
+    df["atr_16"] = df["atr"].rolling(16).mean()
+    df["atr_ratio"] = df["atr"] / (df["atr_16"] + 1e-10)
+
+    # High-low spread (proxy for spread)
+    df["hl_spread"] = (df["high"] - df["low"]) / df["close"] * 100
+
+    # Returns acceleration
+    df["returns_4"] = df["close"].pct_change(4)
+    df["returns_accel"] = df["returns_4"] - df["returns"].rolling(4).mean()
+
+    # Volume-weighted price trend
+    df["vwap_approx"] = (df["close"] * df["volume"]).rolling(8).sum() / (
+        df["volume"].rolling(8).sum() + 1e-10
+    )
+    df["price_vs_vwap"] = (df["close"] - df["vwap_approx"]) / df["vwap_approx"] * 100
+
+    # Clean up intermediate columns
+    drop_cols = ["gain", "loss", "avg_gain", "avg_loss", "rs", "tr"]
+    df = df.drop(columns=[c for c in drop_cols if c in df.columns], errors="ignore")
+
     return df
 
 
@@ -215,31 +348,55 @@ def create_labels(
 # MODEL
 # ============================================================
 class VolatilityPredictor(nn.Module):
-    """Deep neural network for volatility prediction."""
+    """Deeper neural network for volatility prediction with residual connections."""
 
     def __init__(
         self, input_dim: int, hidden_dim: int = HIDDEN_DIM, dropout: float = DROPOUT
     ):
         super().__init__()
 
-        self.network = nn.Sequential(
+        # Input layer
+        self.input_layer = nn.Sequential(
             nn.Linear(input_dim, hidden_dim),
             nn.BatchNorm1d(hidden_dim),
             nn.ReLU(),
             nn.Dropout(dropout),
+        )
+
+        # Hidden layer 1
+        self.hidden1 = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.BatchNorm1d(hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+        )
+
+        # Hidden layer 2
+        self.hidden2 = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim // 2),
             nn.BatchNorm1d(hidden_dim // 2),
             nn.ReLU(),
             nn.Dropout(dropout),
+        )
+
+        # Hidden layer 3
+        self.hidden3 = nn.Sequential(
             nn.Linear(hidden_dim // 2, hidden_dim // 4),
             nn.BatchNorm1d(hidden_dim // 4),
             nn.ReLU(),
-            nn.Dropout(dropout // 2),
-            nn.Linear(hidden_dim // 4, 1),
+            nn.Dropout(dropout * 0.5),
         )
 
+        # Output layer
+        self.output = nn.Linear(hidden_dim // 4, 1)
+
     def forward(self, x):
-        return self.network(x)
+        x = self.input_layer(x)
+        x = self.hidden1(x)
+        x = self.hidden2(x)
+        x = self.hidden3(x)
+        x = self.output(x)
+        return x
 
 
 class VolatilityModel:
@@ -349,18 +506,24 @@ def train_model(
     model = VolatilityPredictor(input_dim=len(feature_columns)).to(device)
 
     # Loss and optimizer
-    # Use weighted loss for imbalanced classes
+    # Use weighted loss for imbalanced classes - boost high-vol predictions
     y_train_np = np.array(y_train, dtype=np.float64)
     pos_count = y_train_np.sum()
     neg_count = len(y_train_np) - pos_count
+
+    # Apply class weighting with multiplier to boost high-vol predictions
+    CLASS_WEIGHT_MULT = 1.5  # Boost high-vol class by 1.5x
     if pos_count > 0:
-        pos_weight_val = neg_count / pos_count
+        pos_weight_val = (neg_count / pos_count) * CLASS_WEIGHT_MULT
     else:
         pos_weight_val = 1.0
+
     pos_weight = torch.tensor([pos_weight_val], device=device)
     criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
-    optimizer = optim.Adam(model.parameters(), lr=LEARNING_RATE)
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=5, factor=0.5)
+    optimizer = optim.Adam(
+        model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY
+    )
+    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=10, factor=0.5)
 
     # Training loop
     best_val_loss = float("inf")
@@ -439,40 +602,69 @@ def main():
 
     # Fetch data
     print("\n[1/4] Fetching historical data from Bybit...")
-    df = fetch_recent_candles(hours_back=8760)  # 1 year
-    print(f"Fetched {len(df)} candles")
+    print("  (Fetching ~1 year of 15-min candles, this may take a few minutes...)")
+    df = fetch_recent_candles(hours_back=35064)  # ~4 years (may be limited by API)
+    print(f"  Fetched {len(df)} candles")
 
     # Create features
     print("\n[2/4] Creating features...")
     df = create_features(df)
 
-    # Define feature columns (exclude raw time columns, use cyclical)
+    # Define feature columns - all features for model
     feature_columns = [
         # Time features (cyclical)
         "hour_sin",
         "hour_cos",
         "dow_sin",
         "dow_cos",
-        # Price/volatility features
+        "dom_sin",
+        "dom_cos",
+        "woy_sin",
+        "woy_cos",
+        "month_sin",
+        "month_cos",
+        # Time flags
+        "is_weekend",
+        "is_month_start",
+        "is_month_end",
+        "is_friday",
+        "is_monday",
+        # Volatility features
         "volatility_4",
         "volatility_8",
-        "volatility_16",
-        "volatility_32",
         "range_4",
         "range_8",
-        "range_16",
-        "range_32",
         "close_to_sma_8",
-        "close_to_sma_16",
-        "close_to_sma_32",
         "momentum_4",
         "momentum_8",
-        "momentum_16",
+        # Volume features
         "volume_ratio",
+        # Candle features
         "gap",
         "body",
         "upper_wick",
         "lower_wick",
+        # Price action features
+        "returns",
+        "returns_8",
+        "returns_std",
+        "atr",
+        "atr_pct",
+        "volume_std",
+        "high_low_ratio",
+        "close_position",
+        # New features for big moves
+        "volume_zscore",
+        "volume_spike",
+        "consecutive_up",
+        "consecutive_down",
+        "range_expansion",
+        "rsi",
+        "bollinger_position",
+        "atr_ratio",
+        "hl_spread",
+        "returns_accel",
+        "price_vs_vwap",
     ]
 
     # Create labels
@@ -489,6 +681,281 @@ def main():
     # Train model
     print("\n[3/4] Training model...")
     model, scaler = train_model(df, feature_columns)
+
+    # ============================================================
+    # NEURAL NETWORK EVALUATION WITH BETTER METRICS
+    # ============================================================
+    print("\n[Bonus] Evaluating Neural Network with confidence metrics...")
+    from sklearn.model_selection import KFold
+
+    X = df[feature_columns].values
+    y = df["label"].values.astype(np.float64)
+
+    X_scaled = scaler.transform(X)
+    X_tensor = torch.FloatTensor(X_scaled)
+    y_tensor = torch.FloatTensor(y).unsqueeze(1)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    X_tensor = X_tensor.to(device)
+    y_tensor = y_tensor.to(device)
+
+    # 5-fold cross-validation for NN
+    kf = KFold(n_splits=5, shuffle=True, random_state=42)
+    nn_preds = np.zeros(len(y))
+
+    for train_idx, val_idx in kf.split(X_scaled):
+        X_train_t = X_tensor[train_idx]
+        y_train_t = y_tensor[train_idx]
+        X_val_t = X_tensor[val_idx]
+
+        # Create fresh model for each fold
+        fold_model = VolatilityPredictor(input_dim=len(feature_columns)).to(device)
+        criterion = torch.nn.BCEWithLogitsLoss()
+        optimizer = torch.optim.Adam(
+            fold_model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY
+        )
+
+        # Quick training (20 epochs per fold for speed)
+        fold_model.train()
+        for _ in range(20):
+            optimizer.zero_grad()
+            out = fold_model(X_train_t)
+            loss = criterion(out, y_train_t)
+            loss.backward()
+            optimizer.step()
+
+        # Predict
+        fold_model.eval()
+        with torch.no_grad():
+            logits = fold_model(X_val_t)
+            probs = torch.sigmoid(logits).cpu().numpy().flatten()
+            nn_preds[val_idx] = probs
+
+    nn_pred = (nn_preds > 0.5).astype(int)
+    nn_confidence = np.abs(nn_preds - 0.5) * 2
+
+    nn_overall_acc = (nn_pred == y).mean()
+    print(f"  NN Overall Accuracy: {nn_overall_acc:.2%}")
+
+    print("\n  NN Accuracy by confidence threshold:")
+    for threshold in [0.3, 0.4, 0.5, 0.6, 0.7, 0.8]:
+        mask = nn_confidence >= threshold
+        if int(mask.sum()) > 0:
+            acc = (nn_pred[mask] == y[mask]).mean()
+            print(
+                f"    >= {threshold:.0%} confidence: {acc:.2%} ({int(mask.sum())} samples)"
+            )
+
+    print("\n  NN Accuracy by actual class:")
+    nn_high_vol_mask = y == 1
+    nn_low_vol_mask = y == 0
+    nn_high_vol_acc = (nn_pred[nn_high_vol_mask] == y[nn_high_vol_mask]).mean()
+    nn_low_vol_acc = (nn_pred[nn_low_vol_mask] == y[nn_low_vol_mask]).mean()
+    print(
+        f"    High volatility (positive): {nn_high_vol_acc:.2%} ({int(nn_high_vol_mask.sum())} samples)"
+    )
+    print(
+        f"    Low volatility (negative): {nn_low_vol_acc:.2%} ({int(nn_low_vol_mask.sum())} samples)"
+    )
+
+    # ============================================================
+    # LOGISTIC REGRESSION BASELINE WITH BETTER METRICS
+    # ============================================================
+    print("\n[Bonus] Training Logistic Regression baseline...")
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.model_selection import cross_val_predict
+
+    X_lr = df[feature_columns].values
+    y_lr = df["label"].values
+
+    lr_model = LogisticRegression(max_iter=1000, class_weight="balanced", C=0.1)
+
+    # Fit on full dataset for saving
+    lr_model.fit(X_lr, y_lr)
+
+    # Get cross-validated probability predictions
+    y_proba = cross_val_predict(lr_model, X_lr, y_lr, cv=5, method="predict_proba")
+    y_pred = (y_proba[:, 1] > 0.5).astype(int)
+
+    # Calculate confidence (distance from 0.5)
+    confidence = np.abs(y_proba[:, 1] - 0.5) * 2  # 0=uncertain, 1=confident
+
+    # Overall accuracy
+    overall_acc = (y_pred == y_lr).mean()
+    print(f"  LR Overall Accuracy: {overall_acc:.2%}")
+
+    # Accuracy by confidence bucket
+    print("\n  Accuracy by confidence threshold:")
+    for threshold in [0.3, 0.4, 0.5, 0.6, 0.7, 0.8]:
+        mask = confidence >= threshold
+        if int(mask.sum()) > 0:
+            acc = (y_pred[mask] == y_lr[mask]).mean()
+            print(
+                f"    >= {threshold:.0%} confidence: {acc:.2%} ({int(mask.sum())} samples)"
+            )
+
+    # Positive vs Negative volatility accuracy
+    print("\n  Accuracy by actual class:")
+    high_vol_mask = y_lr == 1
+    low_vol_mask = y_lr == 0
+    high_vol_acc = (y_pred[high_vol_mask] == y_lr[high_vol_mask]).mean()
+    low_vol_acc = (y_pred[low_vol_mask] == y_lr[low_vol_mask]).mean()
+    print(
+        f"    High volatility (positive): {high_vol_acc:.2%} ({int(high_vol_mask.sum())} samples)"
+    )
+    print(
+        f"    Low volatility (negative): {low_vol_acc:.2%} ({int(low_vol_mask.sum())} samples)"
+    )
+
+    # Filtered: only high-confidence predictions
+    print("\n  High-confidence predictions only (>=70% confidence):")
+    high_conf_mask = confidence >= 0.7
+    if int(high_conf_mask.sum()) > 0:
+        high_conf_acc = (y_pred[high_conf_mask] == y_lr[high_conf_mask]).mean()
+
+        mask_high = np.array(high_conf_mask & high_vol_mask)
+        mask_low = np.array(high_conf_mask & low_vol_mask)
+
+        high_conf_high_vol_acc = (
+            (y_pred[mask_high] == y_lr[mask_high]).mean()
+            if int(mask_high.sum()) > 0
+            else 0.0
+        )
+        high_conf_low_vol_acc = (
+            (y_pred[mask_low] == y_lr[mask_low]).mean()
+            if int(mask_low.sum()) > 0
+            else 0.0
+        )
+
+        print(f"    Overall: {high_conf_acc:.2%} ({int(high_conf_mask.sum())} samples)")
+        print(f"    High volatility: {high_conf_high_vol_acc:.2%}")
+        print(f"    Low volatility: {high_conf_low_vol_acc:.2%}")
+
+    lr_path = MODEL_PATH.replace(".pt", "_lr.pkl")
+    with open(lr_path, "wb") as f:
+        pickle.dump(lr_model, f)
+    print(f"  LR model saved to: {lr_path}")
+
+    # ============================================================
+    # RANDOM FOREST
+    # ============================================================
+    print("\n[Bonus] Training Random Forest...")
+
+    X_train = (
+        X_lr  # Use full dataset since RF handles it internally via cross_val_predict
+    )
+    y_train_val = y_lr
+
+    rf_model = RandomForestClassifier(
+        n_estimators=200,
+        max_depth=10,
+        min_samples_split=10,
+        min_samples_leaf=5,
+        class_weight="balanced",
+        random_state=42,
+        n_jobs=-1,
+    )
+
+    rf_model.fit(X_train, y_train_val)
+
+    # Cross-validated predictions
+    rf_proba = cross_val_predict(rf_model, X_lr, y_lr, cv=5, method="predict_proba")
+    rf_pred = (rf_proba[:, 1] > 0.5).astype(int)
+    rf_confidence = np.abs(rf_proba[:, 1] - 0.5) * 2
+
+    rf_overall_acc = (rf_pred == y_lr).mean()
+    print(f"  RF Overall Accuracy: {rf_overall_acc:.2%}")
+
+    print("  Accuracy by confidence threshold:")
+    for threshold in [0.3, 0.4, 0.5, 0.6, 0.7, 0.8]:
+        mask = rf_confidence >= threshold
+        if int(mask.sum()) > 0:
+            acc = (rf_pred[mask] == y_lr[mask]).mean()
+            print(
+                f"    >= {threshold:.0%} confidence: {acc:.2%} ({int(mask.sum())} samples)"
+            )
+
+    print("  Accuracy by actual class:")
+    rf_high_vol_acc = (rf_pred[high_vol_mask] == y_lr[high_vol_mask]).mean()
+    rf_low_vol_acc = (rf_pred[low_vol_mask] == y_lr[low_vol_mask]).mean()
+    print(
+        f"    High volatility: {rf_high_vol_acc:.2%} ({int(high_vol_mask.sum())} samples)"
+    )
+    print(
+        f"    Low volatility: {rf_low_vol_acc:.2%} ({int(low_vol_mask.sum())} samples)"
+    )
+
+    # RF high confidence
+    rf_high_conf_mask = rf_confidence >= 0.7
+    if int(rf_high_conf_mask.sum()) > 0:
+        rf_high_conf_acc = (
+            rf_pred[rf_high_conf_mask] == y_lr[rf_high_conf_mask]
+        ).mean()
+        print(
+            f"  RF High-confidence (>=70%): {rf_high_conf_acc:.2%} ({int(rf_high_conf_mask.sum())} samples)"
+        )
+
+    rf_path = MODEL_PATH.replace(".pt", "_rf.pkl")
+    with open(rf_path, "wb") as f:
+        pickle.dump(rf_model, f)
+    print(f"  RF model saved to: {rf_path}")
+
+    # ============================================================
+    # GRADIENT BOOSTING
+    # ============================================================
+    print("\n[Bonus] Training Gradient Boosting...")
+
+    gb_model = GradientBoostingClassifier(
+        n_estimators=150,
+        max_depth=5,
+        learning_rate=0.1,
+        min_samples_split=10,
+        min_samples_leaf=5,
+        random_state=42,
+    )
+
+    gb_model.fit(X_train, y_train_val)
+
+    gb_proba = cross_val_predict(gb_model, X_lr, y_lr, cv=5, method="predict_proba")
+    gb_pred = (gb_proba[:, 1] > 0.5).astype(int)
+    gb_confidence = np.abs(gb_proba[:, 1] - 0.5) * 2
+
+    gb_overall_acc = (gb_pred == y_lr).mean()
+    print(f"  GB Overall Accuracy: {gb_overall_acc:.2%}")
+
+    print("  Accuracy by confidence threshold:")
+    for threshold in [0.3, 0.4, 0.5, 0.6, 0.7, 0.8]:
+        mask = gb_confidence >= threshold
+        if int(mask.sum()) > 0:
+            acc = (gb_pred[mask] == y_lr[mask]).mean()
+            print(
+                f"    >= {threshold:.0%} confidence: {acc:.2%} ({int(mask.sum())} samples)"
+            )
+
+    print("  Accuracy by actual class:")
+    gb_high_vol_acc = (gb_pred[high_vol_mask] == y_lr[high_vol_mask]).mean()
+    gb_low_vol_acc = (gb_pred[low_vol_mask] == y_lr[low_vol_mask]).mean()
+    print(
+        f"    High volatility: {gb_high_vol_acc:.2%} ({int(high_vol_mask.sum())} samples)"
+    )
+    print(
+        f"    Low volatility: {gb_low_vol_acc:.2%} ({int(low_vol_mask.sum())} samples)"
+    )
+
+    # GB high confidence
+    gb_high_conf_mask = gb_confidence >= 0.7
+    if int(gb_high_conf_mask.sum()) > 0:
+        gb_high_conf_acc = (
+            gb_pred[gb_high_conf_mask] == y_lr[gb_high_conf_mask]
+        ).mean()
+        print(
+            f"  GB High-confidence (>=70%): {gb_high_conf_acc:.2%} ({int(gb_high_conf_mask.sum())} samples)"
+        )
+
+    gb_path = MODEL_PATH.replace(".pt", "_gb.pkl")
+    with open(gb_path, "wb") as f:
+        pickle.dump(gb_model, f)
+    print(f"  GB model saved to: {gb_path}")
 
     # Save
     print("\n[4/4] Saving model...")

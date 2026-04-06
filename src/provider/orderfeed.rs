@@ -52,7 +52,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::{interval, sleep};
@@ -150,14 +150,13 @@ pub struct BybitFeedConfig {
 
 impl BybitFeedConfig {
     /// Return the correct WebSocket endpoint URL for this config.
+    /// 
+    /// Note: testnet uses mainnet URLs because testnet has limited/live data.
     pub fn ws_url(&self) -> &'static str {
-        match (self.market_type, self.testnet) {
-            (MarketType::Linear, false) => URL_LINEAR,
-            (MarketType::Inverse, false) => URL_INVERSE,
-            (MarketType::Spot, false) => URL_SPOT,
-            (MarketType::Linear, true) => URL_LINEAR_TESTNET,
-            (MarketType::Inverse, true) => URL_INVERSE_TESTNET,
-            (MarketType::Spot, true) => URL_SPOT_TESTNET,
+        match self.market_type {
+            MarketType::Linear => URL_LINEAR,
+            MarketType::Inverse => URL_INVERSE,
+            MarketType::Spot => URL_SPOT,
         }
     }
 
@@ -364,53 +363,48 @@ impl BybitFeed {
                             return Err(ProviderError::ConnectionFailed(e.to_string()));
                         }
 
-                        Some(Ok(Message::Text(text))) => {
-                            match self.parse_frame(&text, &mut seq_tracker) {
-                                Ok(events) => {
-                                    for event in events {
-                                        // If the receiver is gone, shut down cleanly.
-                                        if self.tx.send(event).await.is_err() {
-                                            return Ok(());
+                        Some(Ok(msg)) => {
+                            match msg {
+                                Message::Text(text) => {
+                                    match self.parse_frame(&text, &mut seq_tracker) {
+                                        Ok(events) => {
+                                            for event in events {
+                                                if self.tx.send(event).await.is_err() {
+                                                    return Ok(());
+                                                }
+                                            }
+                                        }
+                                        Err(e @ ProviderError::SequenceGap { .. }) => {
+                                            warn!(
+                                                "[bybit/{}] {e} — forcing reconnect for fresh snapshot",
+                                                self.config.request.symbol.as_str()
+                                            );
+                                            return Err(e);
+                                        }
+                                        Err(e) => {
+                                            warn!(
+                                                "[bybit/{}] parse error (frame skipped): {e}",
+                                                self.config.request.symbol.as_str()
+                                            );
                                         }
                                     }
                                 }
 
-                                // Sequence gap: stop and force a reconnect so the
-                                // outer loop can trigger a fresh snapshot.
-                                Err(e @ ProviderError::SequenceGap { .. }) => {
-                                    warn!(
-                                        "[bybit/{}] {e} — forcing reconnect for fresh snapshot",
-                                        self.config.request.symbol.as_str()
-                                    );
-                                    return Err(e);
+                                Message::Ping(data) => {
+                                    ws_sink
+                                        .send(Message::Pong(data))
+                                        .await
+                                        .map_err(|e| ProviderError::ConnectionFailed(e.to_string()))?;
                                 }
 
-                                // Non-fatal parse errors: log and keep going.
-                                Err(e) => {
-                                    warn!(
-                                        "[bybit/{}] parse error (frame skipped): {e}",
-                                        self.config.request.symbol.as_str()
-                                    );
+                                Message::Close(_) => {
+                                    info!("[bybit] server sent Close frame");
+                                    return Ok(());
                                 }
+
+                                _ => {}
                             }
                         }
-
-                        // WS-level Ping from server → reply with Pong.
-                        Some(Ok(Message::Ping(data))) => {
-                            ws_sink
-                                .send(Message::Pong(data))
-                                .await
-                                .map_err(|e| ProviderError::ConnectionFailed(e.to_string()))?;
-                        }
-
-                        // Server requested a clean close.
-                        Some(Ok(Message::Close(_))) => {
-                            info!("[bybit] server sent Close frame");
-                            return Ok(());
-                        }
-
-                        // Binary and other frame types are unexpected from Bybit.
-                        _ => {}
                     }
                 }
 
@@ -503,7 +497,6 @@ impl BybitFeed {
         };
 
         if topic.starts_with("orderbook") {
-            // Second-pass: deserialise the book payload.
             let raw_book: RawBook = serde_json::from_value(data).map_err(|e| {
                 ProviderError::ParseError(format!("book data deserialise failed: {e}"))
             })?;
@@ -511,7 +504,6 @@ impl BybitFeed {
             let event = self.convert_book(raw_book, ts, msg_type, seq_tracker)?;
             Ok(vec![event])
         } else if topic.starts_with("publicTrade") {
-            // Second-pass: a single frame may carry multiple trades.
             let raw_trades: Vec<RawTrade> = serde_json::from_value(data).map_err(|e| {
                 ProviderError::ParseError(format!("trade data deserialise failed: {e}"))
             })?;
