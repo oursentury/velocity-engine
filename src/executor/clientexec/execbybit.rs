@@ -636,8 +636,6 @@ impl BybitClient {
 
         let usdt = Self::extract_usdt_balance(&json);
 
-        info!("[bybit] wallet balance | accountType={account_type} usdt_balance={usdt:.4}");
-
         Ok(usdt)
     }
 

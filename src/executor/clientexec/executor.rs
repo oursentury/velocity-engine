@@ -730,6 +730,15 @@ impl Executor {
             let is_win = Some(pnl > 0.0);
             let closed_at = Some(now_secs());
 
+            // Log trade closed to console
+            info!(
+                "[executor] TRADE CLOSED | {} @ {:.2} | PnL: {:.4} | {}",
+                fill.side.debug_name(),
+                fill.price,
+                pnl,
+                if is_win.unwrap() { "WIN" } else { "LOSS" }
+            );
+
             let record = TradeRecord {
                 client_order_id,
                 exchange_order_id: fill.exchange_order_id.clone(),
@@ -752,6 +761,15 @@ impl Executor {
             if let Err(e) = self.logger.log_trade(&record) {
                 error!("[executor] failed to log trade: {e}");
             }
+
+            // Log trade opened to console
+            info!(
+                "[executor] TRADE OPENED | {} @ {:.2} | qty: {:.4} | conf: {:.2}",
+                fill.side.debug_name(),
+                fill.price,
+                fill.qty,
+                signal.confidence
+            );
 
             account.record_trade_outcome(pnl, total_fees.unwrap_or(fill.fee), fill.price * fill.qty);
             positions.current = None;
@@ -902,3 +920,16 @@ impl std::fmt::Display for ExecutorError {
 }
 
 impl std::error::Error for ExecutorError {}
+
+trait DebugSide {
+    fn debug_name(&self) -> &'static str;
+}
+
+impl DebugSide for Side {
+    fn debug_name(&self) -> &'static str {
+        match self {
+            Side::Buy => "BUY",
+            Side::Sell => "SELL",
+        }
+    }
+}

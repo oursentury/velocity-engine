@@ -842,7 +842,7 @@ fn setup_logging_and_bus(
         .with_ansi(false)
         .with_target(true)
         .with_thread_ids(false)
-        .with_filter(EnvFilter::new("ave=debug"));
+        .with_filter(EnvFilter::new("aggression_velocity_engine=debug"));
 
     // Stdout layer: INFO and above, with ANSI colour for terminals.
     // Only show INFO from our crate, suppress noisy external crates.
@@ -850,7 +850,7 @@ fn setup_logging_and_bus(
         .with_writer(std::io::stdout)
         .with_ansi(true)
         .with_target(false)
-        .with_filter(EnvFilter::new("ave=info,hyper_util=warn,tokio=warn,reqwest=warn"));
+        .with_filter(EnvFilter::new("aggression_velocity_engine=info,provider=info,hyper_util=warn,tokio=warn,reqwest=warn"));
 
     // Install as the process-wide global subscriber.
     tracing_subscriber::registry()

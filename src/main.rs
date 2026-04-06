@@ -87,7 +87,7 @@ impl VolatilityObserver {
             child: None,
             last_result: None,
             last_prediction_time: std::time::Instant::now(),
-            check_interval_secs: 300,
+            check_interval_secs: 60,  // Refresh every 60 seconds
             initialized: false,
             wrapper_path,
         }
@@ -271,6 +271,66 @@ impl VolatilityObserver {
         }
     }
 
+    /// Update with price from order book - refreshes prediction periodically
+    async fn update_from_book(&mut self, mid_price: f64) {
+        use tokio::io::AsyncWriteExt;
+
+        // Check if we need to refresh prediction
+        if self.last_prediction_time.elapsed().as_secs() < self.check_interval_secs {
+            return;
+        }
+
+        if self.child.is_none() {
+            return;
+        }
+
+        // Send candle-like update (timestamp, open, high, low, close, volume)
+        // Using approximate values from book data
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        let cmd = format!(
+            "update {} {:.2} {:.2} {:.2} {:.2} {:.2}\n",
+            timestamp, mid_price, mid_price, mid_price, mid_price, 0.0
+        );
+
+        if let Some(ref mut child) = self.child {
+            if let Err(e) = child.stdin.as_mut().unwrap().write_all(cmd.as_bytes()).await {
+                warn!("[volatility] failed to update with book: {}", e);
+                return;
+            }
+            if let Err(e) = child.stdin.as_mut().unwrap().flush().await {
+                warn!("[volatility] failed to flush: {}", e);
+                return;
+            }
+
+            // Read response
+            use tokio::io::AsyncBufReadExt;
+            let mut reader = tokio::io::BufReader::new(child.stdout.as_mut().unwrap());
+            let mut line = String::new();
+            if let Ok(bytes) = reader.read_line(&mut line).await {
+                if bytes > 0 {
+                    let parts: Vec<&str> = line.trim().split(',').collect();
+                    if parts.len() == 2 {
+                        if let (Ok(prob), Ok(conf)) =
+                            (parts[0].parse::<f64>(), parts[1].parse::<f64>())
+                        {
+                            let should_block = prob < 0.5 && conf >= 0.7;
+                            self.last_result = Some((should_block, prob, conf));
+                            self.last_prediction_time = std::time::Instant::now();
+                            debug!(
+                                "[volatility] updated from book: prob={:.2} conf={:.2} -> block={}",
+                                prob, conf, should_block
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     async fn shutdown(&mut self) {
         if let Some(ref mut child) = self.child {
             use tokio::io::AsyncWriteExt;
@@ -303,10 +363,10 @@ const DEFAULT_BOOK_THICK_THRESHOLD: f64 = 5.0;
 const DEFAULT_WARMUP_TRADES: usize = 5;
 
 /// Default warmup seconds before first signal.
-const DEFAULT_WARMUP_SECONDS: usize = 30;
+const DEFAULT_WARMUP_SECONDS: usize = 60;  // 3x scaling
 
 /// Default min hold seconds before exit conditions can fire.
-const DEFAULT_MIN_HOLD_SECS: usize = 30;
+const DEFAULT_MIN_HOLD_SECS: usize = 90;  // 3x scaling
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -350,7 +410,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── Engine setup ──────────────────────────────────────────────
     let parser_config = ParserConfig {
-        window_durations: vec![5, 10, 20, 30, 60, 90, 120],
+        // 15s, 30s, 60s, 90s, 180s, 270s, 360s windows (3x scaling for 15-min candles)
+        window_durations: vec![15, 30, 60, 90, 180, 270, 360],
         dominance_threshold: DEFAULT_DOMINANCE_THRESHOLD,
         min_trades: DEFAULT_MIN_TRADES,
         min_window_qty: DEFAULT_MIN_WINDOW_QTY,
@@ -564,9 +625,19 @@ async fn process_event(
 
     parser.update(output);
 
+    // Always update volatility observer with candle data (if available)
+    // This keeps the prediction fresh with recent market data
+    if let Some(book) = &output.book {
+        if let Some(mid) = book.mid_price {
+            // Update with latest candle from the order book
+            // This helps the model stay current
+            volatility_observer.update_from_book(mid).await;
+        }
+    }
+
     // Check volatility filter - block trades when low vol predicted
     if volatility_observer.should_block_trades().await {
-        // Skip signal evaluation - volatility filter is blocking
+        // Still continue to refresh prediction for next time
         return;
     }
 

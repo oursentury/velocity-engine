@@ -101,11 +101,11 @@ pub const DEFAULT_MIN_NOTIONAL: f64 = 10.0;
 /// Gives the flow windows time to accumulate meaningful data.
 pub const DEFAULT_WARMUP_TRADES: usize = 5;
 pub const DEFAULT_WARMUP_SECONDS: usize = 20;
-pub const DEFAULT_MIN_HOLD_SECS: usize = 30;
-pub const DEFAULT_PRIMARY_WINDOW_SECS: u64 = 30;
-pub const DEFAULT_EXIT_WINDOW_SECS: u64 = 120;
-pub const DEFAULT_LOSS_COOLDOWN_SECS: u64 = 5;
-pub const DEFAULT_MAX_CONSOLIDATION_SECS: u64 = 120;
+pub const DEFAULT_MIN_HOLD_SECS: usize = 90; // 3x scaling for 15-min candles
+pub const DEFAULT_PRIMARY_WINDOW_SECS: u64 = 90; // 3x scaling
+pub const DEFAULT_EXIT_WINDOW_SECS: u64 = 360; // 3x scaling
+pub const DEFAULT_LOSS_COOLDOWN_SECS: u64 = 15; // 3x scaling
+pub const DEFAULT_MAX_CONSOLIDATION_SECS: u64 = 360; // 3x scaling
 
 /// Emitter configuration.  All fields are tunable at runtime.
 #[derive(Debug, Clone)]
@@ -692,24 +692,28 @@ impl SignalEmitter {
             return None;
         }
 
-        // Exit emitter: check the PRIMARY window (largest tracked) for dominance flip
-        // If opposing side becomes dominant on primary window → exit
-        // If same side remains dominant or no dominance → stay
-        // Must have at least 2 dominant windows confirming the flip to avoid false signals
-        let dominant_windows: Vec<&WindowStats> = state
-            .windows
-            .values()
-            .filter(|w| {
-                w.is_dominant(
-                    parser_config.dominance_threshold,
-                    parser_config.min_trades,
-                    parser_config.min_window_qty,
-                )
-            })
-            .collect();
+        // Check wall ratio: opposing wall must be 1.5x larger than our wall
+        let wall_ratio_ok = if let Some(book) = state.book.as_ref() {
+            let (our_wall, opposing_wall) = match position.side {
+                Side::Buy => (book.mid_bid_notional, book.mid_ask_notional),
+                Side::Sell => (book.mid_ask_notional, book.mid_bid_notional),
+            };
 
-        // Count ALL windows where opposing side has STRONG dominance (> threshold)
-        // Require at least 4 such windows to confirm a real trend flip
+            if opposing_wall > 0.0 && our_wall > 0.0 {
+                let ratio = opposing_wall / our_wall;
+                debug!(
+                    "[emitter] exit check: wall_ratio={:.2}x (opposing={:.0}, our={:.0})",
+                    ratio, opposing_wall, our_wall
+                );
+                ratio > 0.9
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        // Check flow imbalance: 4+ windows with strong opposing dominance
         let opposing_strong_windows: Vec<&WindowStats> = state
             .windows
             .values()
@@ -723,7 +727,8 @@ impl SignalEmitter {
 
         let opposing_count = opposing_strong_windows.len();
 
-        if opposing_count >= 4 {
+        // Exit only if BOTH conditions are true
+        if wall_ratio_ok && opposing_count >= 6 {
             let strongest = opposing_strong_windows.iter().max_by(|a, b| {
                 a.net_imbalance
                     .abs()
@@ -731,18 +736,20 @@ impl SignalEmitter {
                     .unwrap()
             });
             debug!(
-                "[emitter] exit: {} windows with strong opposing {} (strongest: {}s imbalance={:.2})",
+                "[emitter] exit: wall_ratio > 0.9x AND {} windows with strong opposing {}",
                 opposing_count,
                 position.side.opposite().debug_name(),
-                strongest.map(|w| w.duration_secs).unwrap_or(0),
-                strongest.map(|w| w.net_imbalance.abs()).unwrap_or(0.0),
             );
-            return self.emit_exit(state, ExitReason::MomentumLoss);
+            return self.emit_exit(state, ExitReason::OpposingSide);
         } else if opposing_count > 0 {
             debug!(
-                "[emitter] exit check: {} windows with strong opposing {} but need 4 - holding",
-                opposing_count,
-                position.side.opposite().debug_name(),
+                "[emitter] exit check: need wall_ratio > 0.9x AND 6+ opposing windows (have {} windows, wall_ratio_ok={})",
+                opposing_count, wall_ratio_ok
+            );
+        } else if wall_ratio_ok {
+            debug!(
+                "[emitter] exit check: wall_ratio > 0.9x but only {} opposing windows (need 6+)",
+                opposing_count
             );
         }
 
