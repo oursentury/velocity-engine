@@ -83,6 +83,11 @@ pub const DEFAULT_ENTRY_SIZE_RATIO: f64 = 0.25;
 /// Min passive-side notional (USD) for a "thin" book entry.  Default: 20000.0.
 pub const DEFAULT_THIN_NOTIONAL: f64 = 20000.0;
 
+/// Min opposing imbalance to trigger exit [0.0, 1.0]. Default: 0.75.
+/// Only exits when opposing side has strong dominance (>75% imbalance).
+/// Prevents exits on minor corrections.
+pub const DEFAULT_EXIT_IMBALANCE_THRESHOLD: f64 = 0.75;
+
 /// Min multiplier: our side mid-book notional must be this much larger than opposing side. Default: 1.2.
 pub const DEFAULT_WALL_IMBALANCE_MULTIPLIER: f64 = 0.8;
 
@@ -169,6 +174,9 @@ pub struct EmitterConfig {
     /// Take profit as a fraction of entry price. E.g. 0.015 = 1.5% profit target.
     pub take_profit_pct: f64,
 
+    /// Min opposing imbalance to trigger exit [0.0, 1.0]. Default: 0.75.
+    pub exit_imbalance_threshold: f64,
+
     /// Symbol this emitter is configured for.
     pub symbol: Symbol,
 
@@ -200,6 +208,7 @@ impl Default for EmitterConfig {
             wall_imbalance_multiplier: DEFAULT_WALL_IMBALANCE_MULTIPLIER,
             stop_loss_pct: 0.05,
             take_profit_pct: 0.5,
+            exit_imbalance_threshold: DEFAULT_EXIT_IMBALANCE_THRESHOLD,
             symbol: Symbol::from("SOLUSDT"),
             exchange: crate::provider::providertypes::Exchange::Bybit,
         }
@@ -699,30 +708,42 @@ impl SignalEmitter {
             })
             .collect();
 
-        // Check if OPPOSITE side is dominant on the PRIMARY (largest) window
-        if let Some(primary) = dominant_windows.iter().max_by_key(|w| w.duration_secs) {
-            if primary.dominant_side == Some(position.side.opposite()) {
-                // Require at least 5 windows to confirm the flip
-                let opposing_count = dominant_windows
-                    .iter()
-                    .filter(|w| w.dominant_side == Some(position.side.opposite()))
-                    .count();
+        // Count ALL windows where opposing side has STRONG dominance (> threshold)
+        // Require at least 4 such windows to confirm a real trend flip
+        let opposing_strong_windows: Vec<&WindowStats> = state
+            .windows
+            .values()
+            .filter(|w| {
+                w.dominant_side == Some(position.side.opposite())
+                    && w.net_imbalance.abs() > self.config.exit_imbalance_threshold
+                    && w.total_count >= parser_config.min_trades
+                    && w.total_qty >= parser_config.min_window_qty
+            })
+            .collect();
 
-                if opposing_count == 6 {
-                    debug!(
-                        "[emitter] exit: opposing side {} dominant on {}s (primary), {} windows confirming",
-                        primary.dominant_side.unwrap().debug_name(),
-                        primary.duration_secs,
-                        opposing_count
-                    );
-                    return self.emit_exit(state, ExitReason::MomentumLoss);
-                } else {
-                    debug!(
-                        "[emitter] exit check: opposing side on primary {}s but only {} windows - waiting for confirmation",
-                        primary.duration_secs, opposing_count
-                    );
-                }
-            }
+        let opposing_count = opposing_strong_windows.len();
+
+        if opposing_count >= 4 {
+            let strongest = opposing_strong_windows.iter().max_by(|a, b| {
+                a.net_imbalance
+                    .abs()
+                    .partial_cmp(&b.net_imbalance.abs())
+                    .unwrap()
+            });
+            debug!(
+                "[emitter] exit: {} windows with strong opposing {} (strongest: {}s imbalance={:.2})",
+                opposing_count,
+                position.side.opposite().debug_name(),
+                strongest.map(|w| w.duration_secs).unwrap_or(0),
+                strongest.map(|w| w.net_imbalance.abs()).unwrap_or(0.0),
+            );
+            return self.emit_exit(state, ExitReason::MomentumLoss);
+        } else if opposing_count > 0 {
+            debug!(
+                "[emitter] exit check: {} windows with strong opposing {} but need 4 - holding",
+                opposing_count,
+                position.side.opposite().debug_name(),
+            );
         }
 
         None

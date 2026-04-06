@@ -3,6 +3,30 @@
 version = 4
 
 [[package]]
+name = "aggression-velocity-engine"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "chrono",
+ "dotenv",
+ "futures-util",
+ "hex",
+ "hmac",
+ "log",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1650,30 +1674,6 @@ name = "vcpkg"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
-
-[[package]]
-name = "velocity-engine"
-version = "0.1.0"
-dependencies = [
- "base64",
- "chrono",
- "dotenv",
- "futures-util",
- "hex",
- "hmac",
- "log",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tokio-tungstenite",
- "tokio-util",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "url",
-]
 
 [[package]]
 name = "version_check"

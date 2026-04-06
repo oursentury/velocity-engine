@@ -1,4 +1,4 @@
-# Velocity Engine
+# A.V.E. (Aggression Velocity Engine)
 
 A real-time liquidity-walking trade signal generator with Bybit exchange execution. The engine watches for persistent aggressive order flow that threatens to consume thin passive liquidity, generates signals, and executes orders on Bybit.
 

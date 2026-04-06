@@ -1,6 +1,6 @@
 //! # `main.rs`
 //!
-//! Velocity Engine — a liquidity-walking trade signal generator.
+//! A.V.E. (Aggression Velocity Engine) — a liquidity-walking trade signal generator.
 //!
 //! ## Architecture
 //!
@@ -325,7 +325,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let log_dir = std::env::var("LOG_DIR").unwrap_or_else(|_| "outputs".to_string());
 
     info!(
-        "velocity-engine starting | symbol={} testnet={} log_dir={}",
+        "A.V.E. starting | symbol={} testnet={} log_dir={}",
         symbol, testnet, log_dir
     );
 
@@ -380,6 +380,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         wall_imbalance_multiplier: DEFAULT_WALL_IMBALANCE_MULTIPLIER,
         stop_loss_pct: exec_config.risk.stop_loss_pct,
         take_profit_pct: 0.015,
+        exit_imbalance_threshold: 0.75,
         symbol: Symbol::from(symbol.as_str()),
         exchange: Exchange::Bybit,
     };

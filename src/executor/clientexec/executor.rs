@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::Utc;
 
 use tokio::sync::{broadcast, Mutex};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::engine::types::{SignalType, StrategySignal};
 use crate::provider::providertypes::{Exchange, Price, Qty, Side, Symbol};
@@ -529,6 +529,30 @@ impl Executor {
             "[executor] signal received | type={:?} side={:?} qty={}",
             signal.signal_type, signal.side, signal.quantity
         );
+
+        // Check if we have an open position
+        let has_position = {
+            let pos_guard = self.positions.lock().await;
+            pos_guard.current().is_some()
+        };
+
+        // If in position and receiving opposing side signal → treat as exit
+        // This handles cases where emitter sends opposing signal to close position
+        if has_position {
+            let current_pos = {
+                let pos_guard = self.positions.lock().await;
+                pos_guard.current().cloned()
+            };
+            if let Some(pos) = current_pos {
+                if pos.side != signal.side {
+                    debug!(
+                        "[executor] opposing signal while in position → treating as exit (position={:?}, signal={:?})",
+                        pos.side, signal.side
+                    );
+                    return self.execute_exit(signal).await;
+                }
+            }
+        }
 
         match signal.signal_type {
             SignalType::Entry => self.execute_entry(signal).await,
