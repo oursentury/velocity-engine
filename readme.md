@@ -12,29 +12,29 @@ Bybit WebSocket (SOLUSDT)
   ├─ BybitFeed (WebSocket client)
   ├─ OrderBook (local book state)
   └─ Broadcast bus (ProviderOutput events)
-              │
-      ┌───────┴───────┐
-      ▼               ▼
-[Engine task]    [Executor task]
-      │               │
-      ▼               ▼
- [Parser]        [BybitClient]
-  └─ Flow windows   └─ REST API
-  └─ (5s–120s)     └─ Order execution
-      │
-      ▼
- [Emitter]
-  └─ Entry/Exit signals
-      │
-      ▼
-[Volatility Filter] ─── Python ML model
-      │
-      ▼
- [Executor]
-  ├─ RiskManager (daily loss limits, stop-loss)
-  ├─ PositionManager
-  ├─ AccountState
-  └─ TradeLogger → trades.jsonl
+               │
+       ┌───────┴───────┐
+       ▼               ▼
+  [Engine task]    [Executor task]
+       │               │
+       ▼               ▼
+  [Parser]        [BybitClient]
+   └─ Flow windows   └─ REST API
+   └─ (15s–360s)   └─ Order execution
+       │
+       ▼
+  [Emitter]
+   └─ Entry/Exit signals
+       │
+       ▼
+[Volatility Filter] ─── Python ML model (Random Forest v2)
+       │
+       ▼
+  [Executor]
+   ├─ RiskManager (daily loss limits, stop-loss)
+   ├─ PositionManager
+   ├─ AccountState
+   └─ TradeLogger → trades.jsonl
 ```
 
 ## Current Configuration
@@ -42,14 +42,14 @@ Bybit WebSocket (SOLUSDT)
 | Parameter | Value |
 |-----------|-------|
 | Symbol | SOLUSDT |
-| Primary window | 30s |
-| Exit momentum window | 120s |
-| Min hold | 30s |
+| Windows | 15s, 30s, 60s, 90s, 180s, 270s, 360s |
+| Primary window | 90s |
+| Min hold | 90s |
 | Wall imbalance multiplier | 1.2x |
-| Stop loss | 2% |
+| Stop loss | 1% |
 | Min equity | 50 USDT |
 | Min confidence | 0.80 |
-| Consolidation (loss cooldown) | 5s per loss, max 120s |
+| Consolidation (loss cooldown) | 15s per loss, max 360s |
 | Demo fills | Use live mid-price |
 
 ## Modules
@@ -63,7 +63,7 @@ Bybit WebSocket (SOLUSDT)
 
 ### Engine (`src/engine/`)
 
-- **Parser** (`parser.rs`) — Accumulates trades into rolling flow windows [5s, 10s, 20s, 30s, 60s, 120s]. Computes `net_imbalance`, `dominant_side`, and `buy/sell_qty` per window.
+- **Parser** (`parser.rs`) — Accumulates trades into rolling flow windows [15s, 30s, 60s, 90s, 180s, 270s, 360s]. Computes `net_imbalance`, `dominant_side`, and `buy/sell_qty` per window.
 - **Emitter** (`emitter.rs`) — Evaluates entry/exit conditions. Emits `StrategySignal` with `Entry`, `Exit`, and `ScaleIn` types.
 - **Types** (`types.rs`) — Shared signal types across engine and executor.
 
@@ -72,18 +72,23 @@ Bybit WebSocket (SOLUSDT)
 - **execbybit.rs** — Bybit V5 REST API client. Signs requests with HMAC-SHA256 (hex encoding). Supports demo mode (simulated fills using live mid-price) and live trading.
 - **account.rs** — Tracks balance, equity, unrealised/realised PnL, daily stats, win/loss counts.
 - **position.rs** — Tracks open position state: direction, entry price, size, fees, unrealised PnL.
-- **risk.rs** — Circuit breaker with daily loss limits, max daily trades, min equity, and per-trade stop loss (2% default).
+- **risk.rs** — Circuit breaker with daily loss limits, max daily trades, min equity, and per-trade stop loss (1% default).
 - **logger.rs** — Writes completed trades to `trades.jsonl` in JSON-lines format.
 
 ### Volatility Observer (`src/main.rs` - VolatilityObserver)
 
-ML-based volatility filter using an async Python subprocess. Predicts whether the next hour will have high or low volatility using a logistic regression model trained on SOLUSDT 15-min candles.
+ML-based volatility filter using an async Python subprocess. Predicts whether the next hour will have high or low volatility using a **Random Forest model** trained on SOLUSDT 15-min candles.
 
-**Blocking logic**: `probability < 0.5` AND `confidence >= 0.7` → block trades
+**Blocking logic**: `probability < 0.5` AND `confidence >= 0.5` → block trades
+
+**Model performance** (training accuracy):
+- Overall blocking accuracy: 66.9% at 50% confidence
+- Best threshold for blocking: 50% confidence
 
 **Integration**:
-- Python process spawns lazily on first market event (non-blocking startup)
+- Python process spawns eagerly at startup with initial candle fetch
 - Async I/O using tokio process management
+- Model refreshes every 60 seconds with real market candles
 - Model artifacts in `python/volatility_model/`
 
 ## Strategy: Liquidity Walking
@@ -97,14 +102,23 @@ The strategy captures medium-horizon price movements caused by market orders wal
 1. **Dominant flow detected** — A rolling window shows persistent aggressive pressure on one side (`|net_imbalance| ≥ 0.60`).
 2. **Wall imbalance > 1.2x** — Our side mid-book notional must be 1.2x larger than opposing side.
 3. **Confidence ≥ 0.80** — Signal confidence computed from dominance, wall ratio, and supporting windows.
-4. **Min hold** — At least 30 seconds must pass before exit is considered.
-5. **Warmup** — At least 5 trades and 20 seconds elapsed before first signal.
+4. **Min hold** — At least 90 seconds must pass before exit is considered.
+5. **Warmup** — At least 5 trades and 60 seconds elapsed before first signal.
 
-### Exit Conditions
+### Exit Conditions (Tiered System)
 
-1. **Stop loss** — Exit if price moves 2% against position.
-2. **Break-even** — Unrealised PnL must exceed fees (0.055% taker fee).
-3. **Exit emitter** — Check if opposing side becomes dominant on primary (largest) window with ≥2 windows confirming the flip.
+**FAST EXIT (Early Reversal):**
+- 90s window flips opposing with imbalance > 0.7
+- **AND** wall deteriorated (opposing wall now bigger than ours, ratio < 1.0)
+
+**FALLBACK EXIT (Confirmed Reversal):**
+- Primary (360s) window flips opposing with strong imbalance
+- **AND** wall significantly deteriorated (opposing wall 25% bigger than ours, ratio > 1.25)
+
+**Always:**
+- Stop loss at 1%
+- Break-even check (PnL must exceed fees)
+- Min hold of 90 seconds
 
 ### Consolidation Matrix
 
@@ -112,11 +126,11 @@ After a losing trade, the bot stays out for a cooldown period:
 
 | Consecutive Losses | Cooldown |
 |--------------------|----------|
-| 1 | 5s |
-| 2 | 10s |
-| 3 | 15s |
-| 4 | 20s |
-| 5+ | 120s (capped) |
+| 1 | 15s |
+| 2 | 30s |
+| 3 | 45s |
+| 4 | 60s |
+| 5+ | 360s (capped) |
 
 A winning trade resets the consecutive loss counter to 0.
 
@@ -127,11 +141,13 @@ Additionally:
 
 | Window | Purpose |
 |--------|---------|
-| 5s | Ultra-short burst detection |
-| 10s | Short-term momentum |
-| 30s | Primary entry trigger |
+| 15s | Ultra-short burst detection |
+| 30s | Short-term momentum |
 | 60s | Medium confirmation |
-| 120s | Exit momentum / trend context |
+| 90s | Primary entry trigger / Fast exit canary |
+| 180s | Medium confirmation |
+| 270s | Trend context |
+| 360s | Exit confirmation / Primary exit window |
 
 ## Configuration
 
@@ -155,13 +171,13 @@ pub struct ExecutorConfig {
     pub symbol: Symbol,                  // e.g. SOLUSDT
     pub testnet: bool,                   // demo vs mainnet
     pub api_key: String,                 // from .env
-    pub api_secret: String,             // from .env
+    pub api_secret: String,              // from .env
     pub risk: RiskConfig,                // daily loss limits, stop-loss
     pub log_dir: String,                 // output directory
-    pub observer_enabled: bool,          // ML volatility filter (enabled)
+    pub observer_enabled: bool,           // ML volatility filter (enabled)
     pub max_order_qty: Qty,              // max order size
-    pub default_qty: Qty,                 // fallback order size
-    pub sync_interval_secs: u64,         // position sync interval (5s)
+    pub default_qty: Qty,                // fallback order size
+    pub sync_interval_secs: u64,          // position sync interval (5s)
 }
 ```
 
@@ -222,6 +238,11 @@ Sessions are written to `<log_dir>/sessions.jsonl`:
 - **Emitter reset on failure** — Any failed signal resets emitter to prevent stuck state
 - **Consolidation matrix** — Avoids choppy markets after consecutive losses
 - **Min confidence filter** — Only enters trades with ≥0.80 confidence
+- **Opposing signal handling** — Opposing signals while in position are treated as exits
+- **Volatility filter only blocks entries** — Exits always allowed
+- **Tiered exit system** — Fast exit on 90s window + wall deterioration
+- **Stop loss sent with entry order** — Exchange-level protection on disconnect
+- **Reconnect warmup** — Waits for window refill after disconnect before signaling
 
 ## Known Limitations
 

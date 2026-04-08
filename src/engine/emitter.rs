@@ -739,7 +739,52 @@ impl SignalEmitter {
             false
         };
 
-        // Check primary (longest) window for opposing dominance
+        // Check 90s window for opposing dominance (the "canary" window)
+        // This window flips before longer windows, giving earlier warning
+        let window_90s = state.windows.get(&90);
+
+        let wall_deteriorated = if let Some(book) = state.book.as_ref() {
+            let (our_wall, opposing_wall) = match position.side {
+                Side::Buy => (book.mid_bid_notional, book.mid_ask_notional),
+                Side::Sell => (book.mid_ask_notional, book.mid_bid_notional),
+            };
+            // Wall is deteriorating when opposing wall is growing larger relative to ours
+            // Exit if opposing wall is now bigger than ours (ratio < 1.0)
+            if opposing_wall > 0.0 && our_wall > 0.0 {
+                let current_ratio = our_wall / opposing_wall;
+                current_ratio < 1.0 // Our wall is smaller than opposing
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        // Check 90s window for opposing flip
+        let opposing_90s = if let Some(w) = window_90s {
+            w.dominant_side == Some(position.side.opposite())
+                && w.net_imbalance.abs() > 0.7
+                && w.total_count >= parser_config.min_trades
+                && w.total_qty >= parser_config.min_window_qty
+        } else {
+            false
+        };
+
+        // Exit if 90s window flips AND wall has deteriorated
+        // This catches reversals early: momentum shift + liquidity shift
+        if opposing_90s && wall_deteriorated {
+            debug!("[emitter] exit: 90s window flipped AND wall deteriorated (wall_ratio < 1.0)");
+            return self.emit_exit(state, ExitReason::OpposingSide);
+        } else if opposing_90s {
+            debug!(
+                "[emitter] exit check: 90s window opposing but wall OK (wall_deteriorated={})",
+                wall_deteriorated
+            );
+        } else if wall_deteriorated {
+            debug!("[emitter] exit check: wall deteriorated but 90s window not opposing");
+        }
+
+        // Check primary (longest) window for opposing dominance as fallback
         let primary_window = state.windows.values().max_by_key(|w| w.duration_secs);
 
         if let Some(primary) = primary_window {
@@ -749,9 +794,24 @@ impl SignalEmitter {
                 && primary.total_count >= parser_config.min_trades
                 && primary.total_qty >= parser_config.min_window_qty;
 
-            if wall_ratio_ok && is_opposing_dominant {
+            // Only exit on primary if wall has significantly deteriorated (ratio < 0.8)
+            let strong_wall_deterioration = if let Some(book) = state.book.as_ref() {
+                let (our_wall, opposing_wall) = match position.side {
+                    Side::Buy => (book.mid_bid_notional, book.mid_ask_notional),
+                    Side::Sell => (book.mid_ask_notional, book.mid_bid_notional),
+                };
+                if opposing_wall > 0.0 && our_wall > 0.0 {
+                    opposing_wall / our_wall > 1.25 // Opposing is 25% bigger
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if strong_wall_deterioration && is_opposing_dominant {
                 debug!(
-                    "[emitter] exit: wall_ratio > 1.2x AND primary {}s window has strong opposing {}",
+                    "[emitter] exit: wall_ratio > 1.25x AND primary {}s window has strong opposing {}",
                     primary.duration_secs,
                     opposing_side.debug_name()
                 );
@@ -759,7 +819,7 @@ impl SignalEmitter {
             } else if is_opposing_dominant {
                 debug!(
                     "[emitter] exit check: primary {}s window opposing but wall_ratio_ok={}",
-                    primary.duration_secs, wall_ratio_ok
+                    primary.duration_secs, strong_wall_deterioration
                 );
             }
         }
