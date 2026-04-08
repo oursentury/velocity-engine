@@ -206,7 +206,7 @@ impl Default for EmitterConfig {
             num_windows: 6,
             thin_notional: DEFAULT_THIN_NOTIONAL,
             wall_imbalance_multiplier: DEFAULT_WALL_IMBALANCE_MULTIPLIER,
-            stop_loss_pct: 0.01,
+            stop_loss_pct: 0.005,
             take_profit_pct: 0.5,
             exit_imbalance_threshold: DEFAULT_EXIT_IMBALANCE_THRESHOLD,
             symbol: Symbol::from("SOLUSDT"),

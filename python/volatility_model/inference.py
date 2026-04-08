@@ -284,13 +284,14 @@ class VolatilityObserver:
         self.last_prediction = (0.5, 0.0)  # Cache last prediction
 
     def load(self) -> bool:
-        """Load LR model and scaler."""
+        """Load Random Forest v2 model and scaler."""
         import os
-        from sklearn.linear_model import LogisticRegression
+        from sklearn.ensemble import RandomForestClassifier
 
-        model_path = os.path.join(self.model_dir, "sol_model_weights_lr.pkl")
-        scaler_path = os.path.join(self.model_dir, "sol_scaler.pkl")
-        config_path = os.path.join(self.model_dir, "sol_feature_config.pkl")
+        # Use Random Forest v2 model (best for blocking: 66.9% accuracy)
+        model_path = os.path.join(self.model_dir, "sol_model_weights_v2_rf.pkl")
+        scaler_path = os.path.join(self.model_dir, "sol_scaler_v2.pkl")
+        config_path = os.path.join(self.model_dir, "sol_feature_config_v2.pkl")
 
         if not all(os.path.exists(p) for p in [model_path, scaler_path, config_path]):
             print("Model files not found. Run train.py first.", file=sys.stderr)
@@ -305,11 +306,11 @@ class VolatilityObserver:
         with open(scaler_path, "rb") as f:
             self.scaler = pickle.load(f)
 
-        # Load LR model
+        # Load Random Forest model
         try:
             with open(model_path, "rb") as f:
                 self.lr_model = pickle.load(f)
-            print(f"VolatilityObserver (LR) loaded successfully")
+            print(f"VolatilityObserver (Random Forest v2) loaded successfully")
         except Exception as e:
             print(f"Failed to load model: {e}", file=sys.stderr)
             self.lr_model = None

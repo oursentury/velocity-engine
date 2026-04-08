@@ -71,6 +71,7 @@ use crate::provider::providertypes::{
 };
 
 /// Candle data for volatility model
+#[derive(Clone)]
 struct Candle {
     open: f64,
     high: f64,
@@ -101,6 +102,224 @@ impl Candle {
         self.close = price;
         self.volume += volume;
     }
+
+    /// Returns realized volatility as percentage of price (high-low range / open)
+    fn realized_volatility(&self) -> Option<f64> {
+        if self.open > 0.0 && self.high > self.low {
+            Some((self.high - self.low) / self.open * 100.0)
+        } else {
+            None
+        }
+    }
+}
+
+/// Prediction confidence category
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfidenceLevel {
+    Low,    // conf < 0.3
+    Medium, // 0.3 <= conf < 0.5
+    High,   // conf >= 0.5
+}
+
+/// Stored prediction for accuracy tracking
+#[derive(Debug, Clone)]
+struct StoredPrediction {
+    prob: f64,
+    conf: f64,
+    confidence_level: ConfidenceLevel,
+    predicted_high_vol: bool, // true if prob >= 0.5
+    candle_timestamp: u64,
+    stored_at: std::time::Instant,
+}
+
+/// Accuracy tracking for each prediction category
+#[derive(Debug, Clone, Default)]
+struct PredictionAccuracy {
+    total: u32,
+    correct: u32,
+    actual_high_vol_count: u32,
+}
+
+impl PredictionAccuracy {
+    fn accuracy(&self) -> f64 {
+        if self.total > 0 {
+            self.correct as f64 / self.total as f64 * 100.0
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Comprehensive accuracy tracking for model predictions
+#[derive(Debug, Clone)]
+struct AccuracyTracker {
+    // Low confidence predictions (conf < 0.4)
+    low_conf_high_vol: PredictionAccuracy, // predicted HIGH vol, low conf
+    low_conf_low_vol: PredictionAccuracy,  // predicted LOW vol, low conf
+
+    // Medium confidence predictions (0.4 <= conf < 0.6)
+    med_conf_high_vol: PredictionAccuracy,
+    med_conf_low_vol: PredictionAccuracy,
+
+    // High confidence predictions (conf >= 0.6)
+    high_conf_high_vol: PredictionAccuracy, // predicted HIGH vol, high conf
+    high_conf_low_vol: PredictionAccuracy,  // predicted LOW vol, high conf (blocking)
+
+    // Pending predictions awaiting candle completion
+    pending_predictions: Vec<StoredPrediction>,
+}
+
+impl AccuracyTracker {
+    fn new() -> Self {
+        Self {
+            low_conf_high_vol: PredictionAccuracy::default(),
+            low_conf_low_vol: PredictionAccuracy::default(),
+            med_conf_high_vol: PredictionAccuracy::default(),
+            med_conf_low_vol: PredictionAccuracy::default(),
+            high_conf_high_vol: PredictionAccuracy::default(),
+            high_conf_low_vol: PredictionAccuracy::default(),
+            pending_predictions: Vec::new(),
+        }
+    }
+
+    fn record_prediction(&mut self, prob: f64, conf: f64, candle_timestamp: u64) {
+        let predicted_high_vol = prob >= 0.5;
+        let confidence_level = if conf < 0.3 {
+            ConfidenceLevel::Low
+        } else if conf < 0.5 {
+            ConfidenceLevel::Medium
+        } else {
+            ConfidenceLevel::High
+        };
+
+        let prediction = StoredPrediction {
+            prob,
+            conf,
+            confidence_level,
+            predicted_high_vol,
+            candle_timestamp,
+            stored_at: std::time::Instant::now(),
+        };
+
+        self.pending_predictions.push(prediction);
+    }
+
+    fn evaluate_accuracy(&mut self, completed_candle: &Candle) {
+        if let Some(actual_vol) = completed_candle.realized_volatility() {
+            let actual_high_vol = actual_vol > 1.0; // >1% range = high vol
+
+            // Drain matching predictions and evaluate them
+            let matching: Vec<_> = self
+                .pending_predictions
+                .iter()
+                .filter(|p| p.candle_timestamp == completed_candle.timestamp)
+                .cloned()
+                .collect();
+
+            for pred in matching {
+                // Find and update the correct accuracy bucket
+                let (cl, phv) = (pred.confidence_level, pred.predicted_high_vol);
+                let was_correct = pred.predicted_high_vol == actual_high_vol;
+
+                let accuracy = match (cl, phv) {
+                    (ConfidenceLevel::Low, true) => &mut self.low_conf_high_vol,
+                    (ConfidenceLevel::Low, false) => &mut self.low_conf_low_vol,
+                    (ConfidenceLevel::Medium, true) => &mut self.med_conf_high_vol,
+                    (ConfidenceLevel::Medium, false) => &mut self.med_conf_low_vol,
+                    (ConfidenceLevel::High, true) => &mut self.high_conf_high_vol,
+                    (ConfidenceLevel::High, false) => &mut self.high_conf_low_vol,
+                };
+
+                accuracy.total += 1;
+                if actual_high_vol {
+                    accuracy.actual_high_vol_count += 1;
+                }
+                if was_correct {
+                    accuracy.correct += 1;
+                }
+
+                debug!(
+                    "[volatility] prediction eval: predicted={} actual={} (vol={:.2}%) correct={} conf={:.2}",
+                    if pred.predicted_high_vol {
+                        "HIGH"
+                    } else {
+                        "LOW"
+                    },
+                    if actual_high_vol { "HIGH" } else { "LOW" },
+                    actual_vol,
+                    was_correct,
+                    pred.conf
+                );
+            }
+
+            // Remove evaluated predictions
+            self.pending_predictions
+                .retain(|p| p.candle_timestamp != completed_candle.timestamp);
+        }
+    }
+
+    fn get_accuracy(&self, cl: ConfidenceLevel, phv: bool) -> &PredictionAccuracy {
+        match (cl, phv) {
+            (ConfidenceLevel::Low, true) => &self.low_conf_high_vol,
+            (ConfidenceLevel::Low, false) => &self.low_conf_low_vol,
+            (ConfidenceLevel::Medium, true) => &self.med_conf_high_vol,
+            (ConfidenceLevel::Medium, false) => &self.med_conf_low_vol,
+            (ConfidenceLevel::High, true) => &self.high_conf_high_vol,
+            (ConfidenceLevel::High, false) => &self.high_conf_low_vol,
+        }
+    }
+
+    fn log_summary(&self) {
+        info!("[volatility] === Prediction Accuracy Summary ===");
+
+        info!("LOW CONF (< 0.5):");
+        info!(
+            "  HIGH vol: {}/{} correct ({:.1}%), actual_high={}",
+            self.low_conf_high_vol.correct,
+            self.low_conf_high_vol.total,
+            self.low_conf_high_vol.accuracy(),
+            self.low_conf_high_vol.actual_high_vol_count
+        );
+        info!(
+            "  LOW vol:  {}/{} correct ({:.1}%), actual_high={}",
+            self.low_conf_low_vol.correct,
+            self.low_conf_low_vol.total,
+            self.low_conf_low_vol.accuracy(),
+            self.low_conf_low_vol.actual_high_vol_count
+        );
+
+        info!("MED CONF (0.5-0.7):");
+        info!(
+            "  HIGH vol: {}/{} correct ({:.1}%), actual_high={}",
+            self.med_conf_high_vol.correct,
+            self.med_conf_high_vol.total,
+            self.med_conf_high_vol.accuracy(),
+            self.med_conf_high_vol.actual_high_vol_count
+        );
+        info!(
+            "  LOW vol:  {}/{} correct ({:.1}%), actual_high={}",
+            self.med_conf_low_vol.correct,
+            self.med_conf_low_vol.total,
+            self.med_conf_low_vol.accuracy(),
+            self.med_conf_low_vol.actual_high_vol_count
+        );
+
+        info!("HIGH CONF (>= 0.7):");
+        info!(
+            "  HIGH vol: {}/{} correct ({:.1}%), actual_high={}",
+            self.high_conf_high_vol.correct,
+            self.high_conf_high_vol.total,
+            self.high_conf_high_vol.accuracy(),
+            self.high_conf_high_vol.actual_high_vol_count
+        );
+        info!(
+            "  LOW vol (BLOCKING): {}/{} correct ({:.1}%), actual_high={}",
+            self.high_conf_low_vol.correct,
+            self.high_conf_low_vol.total,
+            self.high_conf_low_vol.accuracy(),
+            self.high_conf_low_vol.actual_high_vol_count
+        );
+    }
 }
 
 /// Volatility observer: uses async Python subprocess for non-blocking predictions
@@ -113,7 +332,13 @@ struct VolatilityObserver {
     wrapper_path: std::path::PathBuf,
     /// Current candle being built (15-min periods)
     current_candle: Candle,
-    candle_period_ms: u64,  // 15 mins = 900,000 ms
+    candle_period_ms: u64, // 15 mins = 900,000 ms
+    /// Completed candles for accuracy evaluation
+    completed_candles: Vec<Candle>,
+    /// Pending predictions awaiting candle completion
+    pending_predictions: Vec<StoredPrediction>,
+    /// Accuracy tracking
+    accuracy_tracker: AccuracyTracker,
 }
 
 impl VolatilityObserver {
@@ -126,7 +351,7 @@ impl VolatilityObserver {
             .unwrap()
             .as_millis() as u64;
         let candle_start = (now / candle_period_ms) * candle_period_ms;
-        
+
         Self {
             child: None,
             last_result: None,
@@ -136,6 +361,9 @@ impl VolatilityObserver {
             wrapper_path,
             current_candle: Candle::new(candle_start),
             candle_period_ms,
+            completed_candles: Vec::with_capacity(100),
+            pending_predictions: Vec::with_capacity(50),
+            accuracy_tracker: AccuracyTracker::new(),
         }
     }
 
@@ -162,7 +390,14 @@ impl VolatilityObserver {
             .arg("-u")
             .arg(&self.wrapper_path)
             .current_dir(std::env::current_dir().unwrap_or_default())
-            .env("PYTHONPATH", self.wrapper_path.parent().unwrap_or(&std::path::PathBuf::from(".")).to_string_lossy().as_ref())
+            .env(
+                "PYTHONPATH",
+                self.wrapper_path
+                    .parent()
+                    .unwrap_or(&std::path::PathBuf::from("."))
+                    .to_string_lossy()
+                    .as_ref(),
+            )
             .env("PYTHONUNBUFFERED", "1")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -172,7 +407,7 @@ impl VolatilityObserver {
 
         if let Some(ref mut child) = child {
             use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-            
+
             // Wait for READY signal (model loaded and initialized)
             let mut reader = tokio::io::BufReader::new(child.stdout.as_mut().unwrap());
             let mut line = String::new();
@@ -232,7 +467,7 @@ impl VolatilityObserver {
                         if let (Ok(prob), Ok(conf)) =
                             (parts[0].parse::<f64>(), parts[1].parse::<f64>())
                         {
-                            let should_block = prob < 0.5 && conf >= 0.7;
+                            let should_block = prob < 0.5 && conf >= 0.5;
                             self.last_result = Some((should_block, prob, conf));
                             info!(
                                 "[volatility] initial pred: prob={:.2} conf={:.2} -> block={}",
@@ -302,7 +537,7 @@ impl VolatilityObserver {
                         if let (Ok(prob), Ok(conf)) =
                             (parts[0].parse::<f64>(), parts[1].parse::<f64>())
                         {
-                            let should_block = prob < 0.5 && conf >= 0.7;
+                            let should_block = prob < 0.5 && conf >= 0.5;
                             self.last_result = Some((should_block, prob, conf));
                             info!(
                                 "[volatility] pred: prob={:.2} conf={:.2} -> block={}",
@@ -324,7 +559,8 @@ impl VolatilityObserver {
         }
 
         // Check if we need to refresh prediction
-        let needs_refresh = self.last_prediction_time.elapsed().as_secs() >= self.check_interval_secs;
+        let needs_refresh =
+            self.last_prediction_time.elapsed().as_secs() >= self.check_interval_secs;
 
         // Check if candle period has changed (new candle)
         let current_period = trade_time_ms / self.candle_period_ms;
@@ -333,10 +569,30 @@ impl VolatilityObserver {
 
         // Update current candle
         if new_candle {
+            // Complete old candle and evaluate accuracy
+            if self.current_candle.volume > 0.0 {
+                self.accuracy_tracker
+                    .evaluate_accuracy(&self.current_candle);
+                self.completed_candles.push(self.current_candle.clone());
+
+                // Keep only last 100 candles
+                if self.completed_candles.len() > 100 {
+                    self.completed_candles.remove(0);
+                }
+
+                // Log summary every 10 candles
+                if self.completed_candles.len() % 10 == 0 {
+                    self.accuracy_tracker.log_summary();
+                }
+            }
+
             // Start new candle
             let new_timestamp = current_period * self.candle_period_ms;
             self.current_candle = Candle::new(new_timestamp);
-            debug!("[volatility] new candle period started at {}", new_timestamp);
+            debug!(
+                "[volatility] new candle period started at {}",
+                new_timestamp
+            );
         }
         self.current_candle.update(price, volume);
 
@@ -351,19 +607,20 @@ impl VolatilityObserver {
         use tokio::io::AsyncWriteExt;
 
         let candle = &self.current_candle;
-        
+
         let cmd = format!(
             "update {} {:.4} {:.4} {:.4} {:.4} {:.4}\n",
-            candle.timestamp,
-            candle.open,
-            candle.high,
-            candle.low,
-            candle.close,
-            candle.volume
+            candle.timestamp, candle.open, candle.high, candle.low, candle.close, candle.volume
         );
 
         if let Some(ref mut child) = self.child {
-            if let Err(e) = child.stdin.as_mut().unwrap().write_all(cmd.as_bytes()).await {
+            if let Err(e) = child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(cmd.as_bytes())
+                .await
+            {
                 warn!("[volatility] failed to send candle: {}", e);
                 return;
             }
@@ -383,9 +640,14 @@ impl VolatilityObserver {
                         if let (Ok(prob), Ok(conf)) =
                             (parts[0].parse::<f64>(), parts[1].parse::<f64>())
                         {
-                            let should_block = prob < 0.5 && conf >= 0.7;
+                            let should_block = prob < 0.5 && conf >= 0.5;
                             self.last_result = Some((should_block, prob, conf));
                             self.last_prediction_time = std::time::Instant::now();
+
+                            // Record prediction for accuracy tracking
+                            self.accuracy_tracker
+                                .record_prediction(prob, conf, candle.timestamp);
+
                             debug!(
                                 "[volatility] updated: prob={:.2} conf={:.2} block={}",
                                 prob, conf, should_block
@@ -429,10 +691,10 @@ const DEFAULT_BOOK_THICK_THRESHOLD: f64 = 5.0;
 const DEFAULT_WARMUP_TRADES: usize = 5;
 
 /// Default warmup seconds before first signal.
-const DEFAULT_WARMUP_SECONDS: usize = 60;  // 3x scaling
+const DEFAULT_WARMUP_SECONDS: usize = 60; // 3x scaling
 
 /// Default min hold seconds before exit conditions can fire.
-const DEFAULT_MIN_HOLD_SECS: usize = 90;  // 3x scaling
+const DEFAULT_MIN_HOLD_SECS: usize = 90; // 3x scaling
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -702,14 +964,18 @@ async fn process_event(
     // This keeps the prediction fresh with real market data
     if let MarketEvent::Trade(ref trade) = output.event {
         if trade.qty > 0.0 && trade.price > 0.0 {
-            volatility_observer.update_from_trade(trade.price, trade.qty, trade.ts).await;
+            volatility_observer
+                .update_from_trade(trade.price, trade.qty, trade.ts)
+                .await;
         }
     }
 
     if let Some(signal) = emitter.evaluate(parser.state(), parser.config()) {
         // Block entries (not exits) when low volatility is predicted
         // Exits should always be allowed - we want to close positions
-        if signal.signal_type == SignalType::Entry && volatility_observer.should_block_trades().await {
+        if signal.signal_type == SignalType::Entry
+            && volatility_observer.should_block_trades().await
+        {
             debug!("[main] entry blocked by volatility filter");
             return;
         }

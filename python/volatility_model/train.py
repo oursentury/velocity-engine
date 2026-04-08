@@ -7,6 +7,7 @@ Uses PyTorch for deep learning.
 import os
 import pickle
 import warnings
+from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -16,11 +17,265 @@ import requests
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader, TensorDataset
-from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
+from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
 from sklearn.model_selection import cross_val_predict
+from torch.utils.data import DataLoader, TensorDataset
 
 warnings.filterwarnings("ignore")
+
+
+# ============================================================
+# ACCURACY TRACKING
+# ============================================================
+class PredictionAccuracyTracker:
+    """Tracks prediction accuracy by confidence level and prediction type."""
+
+    def __init__(self):
+        # Categories: (confidence_level, predicted_high_vol)
+        # confidence_level: 'low' (<0.5), 'med' (0.5-0.7), 'high' (>=0.7)
+        # predicted_high_vol: True/False
+        self.categories = {
+            ("low", True): {"total": 0, "correct": 0, "actual_high_vol": 0},
+            ("low", False): {"total": 0, "correct": 0, "actual_high_vol": 0},
+            ("med", True): {"total": 0, "correct": 0, "actual_high_vol": 0},
+            ("med", False): {"total": 0, "correct": 0, "actual_high_vol": 0},
+            ("high", True): {"total": 0, "correct": 0, "actual_high_vol": 0},
+            ("high", False): {"total": 0, "correct": 0, "actual_high_vol": 0},
+        }
+
+    def classify_confidence(self, conf: float) -> str:
+        if conf < 0.5:
+            return "low"
+        elif conf < 0.7:
+            return "med"
+        else:
+            return "high"
+
+    def record(self, prob: float, conf: float, actual_high_vol: bool):
+        """Record a prediction and its outcome."""
+        predicted_high_vol = prob >= 0.5
+        conf_level = self.classify_confidence(conf)
+        key = (conf_level, predicted_high_vol)
+
+        self.categories[key]["total"] += 1
+        if actual_high_vol:
+            self.categories[key]["actual_high_vol"] += 1
+        if predicted_high_vol == actual_high_vol:
+            self.categories[key]["correct"] += 1
+
+    def accuracy(self, key: Tuple[str, bool]) -> float:
+        data = self.categories[key]
+        if data["total"] == 0:
+            return 0.0
+        return data["correct"] / data["total"] * 100
+
+    def print_report(self, model_name: str = ""):
+        """Print detailed accuracy report."""
+        if model_name:
+            print(f"\n{'=' * 60}")
+            print(f"  {model_name} - PREDICTION ACCURACY REPORT")
+            print(f"{'=' * 60}")
+
+        # LOW CONFIDENCE (< 0.4)
+        print(f"\n  LOW CONFIDENCE (< 0.4):")
+        key = ("low", True)
+        d = self.categories[key]
+        print(
+            f"    Predicted HIGH vol:  {self.accuracy(key):5.1f}% correct "
+            f"({d['correct']}/{d['total']}, actual_high={d['actual_high_vol']})"
+        )
+
+        key = ("low", False)
+        d = self.categories[key]
+        print(
+            f"    Predicted LOW vol:   {self.accuracy(key):5.1f}% correct "
+            f"({d['correct']}/{d['total']}, actual_high={d['actual_high_vol']})"
+        )
+
+        # MEDIUM CONFIDENCE (0.4 - 0.6)
+        print(f"\n  MEDIUM CONFIDENCE (0.4 - 0.6):")
+        key = ("med", True)
+        d = self.categories[key]
+        print(
+            f"    Predicted HIGH vol:  {self.accuracy(key):5.1f}% correct "
+            f"({d['correct']}/{d['total']}, actual_high={d['actual_high_vol']})"
+        )
+
+        key = ("med", False)
+        d = self.categories[key]
+        print(
+            f"    Predicted LOW vol:   {self.accuracy(key):5.1f}% correct "
+            f"({d['correct']}/{d['total']}, actual_high={d['actual_high_vol']})"
+        )
+
+        # HIGH CONFIDENCE (>= 0.6)
+        print(f"\n  HIGH CONFIDENCE (>= 0.6):")
+        key = ("high", True)
+        d = self.categories[key]
+        print(
+            f"    Predicted HIGH vol:  {self.accuracy(key):5.1f}% correct "
+            f"({d['correct']}/{d['total']}, actual_high={d['actual_high_vol']})"
+        )
+
+        key = ("high", False)
+        d = self.categories[key]
+        print(
+            f"    Predicted LOW vol (BLOCKING): {self.accuracy(key):5.1f}% correct "
+            f"({d['correct']}/{d['total']}, actual_high={d['actual_high_vol']})"
+        )
+
+        key = ("low", False)
+        d = self.categories[key]
+        print(
+            f"    Predicted LOW vol:   {self.accuracy(key):5.1f}% correct "
+            f"({d['correct']}/{d['total']}, actual_high={d['actual_high_vol']})"
+        )
+
+        # MEDIUM CONFIDENCE (0.5 - 0.7)
+        print(f"\n  MEDIUM CONFIDENCE (0.5 - 0.7):")
+        key = ("med", True)
+        d = self.categories[key]
+        print(
+            f"    Predicted HIGH vol:  {self.accuracy(key):5.1f}% correct "
+            f"({d['correct']}/{d['total']}, actual_high={d['actual_high_vol']})"
+        )
+
+        key = ("med", False)
+        d = self.categories[key]
+        print(
+            f"    Predicted LOW vol:   {self.accuracy(key):5.1f}% correct "
+            f"({d['correct']}/{d['total']}, actual_high={d['actual_high_vol']})"
+        )
+
+        # HIGH CONFIDENCE (>= 0.7)
+        print(f"\n  HIGH CONFIDENCE (>= 0.7):")
+        key = ("high", True)
+        d = self.categories[key]
+        print(
+            f"    Predicted HIGH vol:  {self.accuracy(key):5.1f}% correct "
+            f"({d['correct']}/{d['total']}, actual_high={d['actual_high_vol']})"
+        )
+
+        key = ("high", False)
+        d = self.categories[key]
+        print(
+            f"    Predicted LOW vol (BLOCKING): {self.accuracy(key):5.1f}% correct "
+            f"({d['correct']}/{d['total']}, actual_high={d['actual_high_vol']})"
+        )
+
+        # Summary interpretation
+        print(f"\n  INTERPRETATION:")
+        blocking_key = ("high", False)
+        blocking_data = self.categories[blocking_key]
+        if blocking_data["total"] > 0:
+            blocking_accuracy = self.accuracy(blocking_key)
+            if blocking_accuracy >= 70:
+                print(f"    ✓ Blocking is RELIABLE ({blocking_accuracy:.1f}% accurate)")
+            elif blocking_accuracy >= 50:
+                print(
+                    f"    ~ Blocking is UNCERTAIN ({blocking_accuracy:.1f}% accurate)"
+                )
+            else:
+                print(
+                    f"    ✗ Blocking is UNRELIABLE ({blocking_accuracy:.1f}% accurate)"
+                )
+
+            # Check if it predicted LOW vol correctly (no high vol occurred)
+            if blocking_data["actual_high_vol"] == 0:
+                print(f"      → When blocking, vol stayed low (no false blocks)")
+            else:
+                false_block_rate = (
+                    (blocking_data["total"] - blocking_data["correct"])
+                    / blocking_data["total"]
+                    * 100
+                )
+                print(
+                    f"      → False block rate: {false_block_rate:.1f}% (blocked but vol went high)"
+                )
+        else:
+            print(f"    No high-confidence blocking predictions yet")
+
+    def summary_stats(self) -> Dict:
+        """Return summary statistics."""
+        total = sum(d["total"] for d in self.categories.values())
+        total_correct = sum(d["correct"] for d in self.categories.values())
+
+        return {
+            "total_predictions": total,
+            "total_correct": total_correct,
+            "overall_accuracy": total_correct / total * 100 if total > 0 else 0,
+            "high_conf_blocking_accuracy": self.accuracy(("high", False)),
+            "high_conf_blocking_count": self.categories[("high", False)]["total"],
+        }
+
+
+def analyze_model_accuracy(
+    y_true: np.ndarray, y_prob: np.ndarray, model_name: str = ""
+):
+    """Analyze model predictions by confidence level and type."""
+    tracker = PredictionAccuracyTracker()
+
+    # Calculate confidence (distance from 0.5)
+    confidence = np.abs(y_prob - 0.5) * 2
+    y_pred = (y_prob >= 0.5).astype(int)
+    actual_high_vol = y_true == 1
+
+    # Record each prediction
+    for i in range(len(y_true)):
+        tracker.record(y_prob[i], confidence[i], actual_high_vol[i])
+
+    # Print detailed report
+    tracker.print_report(model_name)
+
+    # Also print blocking accuracy at each confidence level
+    print("\n  BLOCKING ACCURACY (Predicting LOW vol) by Confidence Threshold:")
+    print("  " + "-" * 60)
+
+    thresholds = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]
+
+    for thresh in thresholds:
+        # Filter predictions that predicted LOW vol (prob < 0.5)
+        low_vol_pred_mask = y_prob < 0.5
+        high_conf_mask = confidence >= thresh
+        combined_mask = low_vol_pred_mask & high_conf_mask
+
+        if combined_mask.sum() > 0:
+            # Check how many were actually low vol (correct)
+            predicted_low_was_correct = y_pred[combined_mask] == y_true[combined_mask]
+            accuracy = predicted_low_was_correct.mean() * 100
+
+            # How many actually had high vol (false blocks)
+            false_blocks = actual_high_vol[combined_mask].sum()
+            total = combined_mask.sum()
+
+            print(
+                f"    conf >= {thresh:.0%}: {accuracy:5.1f}% accurate ({total:4d} signals, {int(false_blocks)} false blocks)"
+            )
+        else:
+            print(f"    conf >= {thresh:.0%}: No predictions")
+
+    # Find best threshold for blocking
+    best_thresh = 0
+    best_accuracy = 0
+    for thresh in thresholds:
+        low_vol_pred_mask = y_prob < 0.5
+        high_conf_mask = confidence >= thresh
+        combined_mask = low_vol_pred_mask & high_conf_mask
+
+        if combined_mask.sum() >= 10:  # At least 10 samples
+            predicted_low_was_correct = y_pred[combined_mask] == y_true[combined_mask]
+            accuracy = predicted_low_was_correct.mean() * 100
+            if accuracy > best_accuracy:
+                best_accuracy = accuracy
+                best_thresh = thresh
+
+    if best_thresh > 0:
+        print(
+            f"\n  BEST threshold for blocking: {best_thresh:.0%} ({best_accuracy:.1f}% accuracy)"
+        )
+
+    return tracker
+
 
 # ============================================================
 # CONFIG
@@ -31,9 +286,9 @@ INTERVAL = "15"  # 15min candles for granular data
 VOLATILITY_THRESHOLD_PCT = 1.5  # 1.5% range = high volatility
 LOOKAHEAD_HOURS = 1  # Predict next 1 hour instead of 2
 TRAIN_START_DATE = "2024-01-01"
-MODEL_PATH = "sol_model_weights.pt"
-SCALER_PATH = "sol_scaler.pkl"
-FEATURE_CONFIG_PATH = "sol_feature_config.pkl"
+MODEL_PATH = "sol_model_weights_v2.pt"
+SCALER_PATH = "sol_scaler_v2.pkl"
+FEATURE_CONFIG_PATH = "sol_feature_config_v2.pkl"
 DATA_CACHE_PATH = "sol_candles.csv"  # Cache fetched candles
 
 # Hyperparameters
@@ -50,7 +305,7 @@ WEIGHT_DECAY = 0.01  # L2 regularization
 # DATA FETCHING
 # ============================================================
 def fetch_candles(
-    symbol: str, interval: str, start_time: str, limit: int = 200
+    symbol: str, interval: str, start_time: str, limit: int = 1000
 ) -> List[Dict]:
     """Fetch historical candles from Bybit with retry logic."""
     import time
@@ -61,7 +316,7 @@ def fetch_candles(
         "symbol": symbol,
         "interval": interval,
         "startTime": int(datetime.fromisoformat(start_time).timestamp() * 1000),
-        "limit": limit,
+        "limit": limit,  # Increased from 200 to 1000
     }
 
     # Retry logic for rate limiting
@@ -120,9 +375,10 @@ def fetch_recent_candles(
     all_candles = []
     request_count = 0
     max_candles = hours_back * 4  # 4 candles per hour (15-min intervals)
+    prev_last_ts = None
 
     while start_time < end_time and len(all_candles) < max_candles:
-        candles = fetch_candles(symbol, interval, start_time.isoformat(), 200)
+        candles = fetch_candles(symbol, interval, start_time.isoformat(), 1000)
         if not candles:
             break
 
@@ -600,10 +856,12 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Using device: {device}")
 
-    # Fetch data
+    # Fetch data - use larger hours_back for more training samples
     print("\n[1/4] Fetching historical data from Bybit...")
-    print("  (Fetching ~1 year of 15-min candles, this may take a few minutes...)")
-    df = fetch_recent_candles(hours_back=35064)  # ~4 years (may be limited by API)
+    print(
+        "  (Fetching maximum available 15-min candles, this may take several minutes...)"
+    )
+    df = fetch_recent_candles(hours_back=200000)  # Try to fetch as much as possible
     print(f"  Fetched {len(df)} candles")
 
     # Create features
@@ -759,9 +1017,12 @@ def main():
     )
 
     # ============================================================
-    # LOGISTIC REGRESSION BASELINE WITH BETTER METRICS
+    # LOGISTIC REGRESSION BASELINE WITH COMPREHENSIVE ACCURACY TRACKING
     # ============================================================
-    print("\n[Bonus] Training Logistic Regression baseline...")
+    print("\n" + "=" * 60)
+    print("  LOGISTIC REGRESSION EVALUATION")
+    print("=" * 60)
+
     from sklearn.linear_model import LogisticRegression
     from sklearn.model_selection import cross_val_predict
 
@@ -782,54 +1043,11 @@ def main():
 
     # Overall accuracy
     overall_acc = (y_pred == y_lr).mean()
-    print(f"  LR Overall Accuracy: {overall_acc:.2%}")
+    print(f"\n  Overall Accuracy: {overall_acc:.2%}")
+    print(f"  Total samples: {len(y_lr)}")
 
-    # Accuracy by confidence bucket
-    print("\n  Accuracy by confidence threshold:")
-    for threshold in [0.3, 0.4, 0.5, 0.6, 0.7, 0.8]:
-        mask = confidence >= threshold
-        if int(mask.sum()) > 0:
-            acc = (y_pred[mask] == y_lr[mask]).mean()
-            print(
-                f"    >= {threshold:.0%} confidence: {acc:.2%} ({int(mask.sum())} samples)"
-            )
-
-    # Positive vs Negative volatility accuracy
-    print("\n  Accuracy by actual class:")
-    high_vol_mask = y_lr == 1
-    low_vol_mask = y_lr == 0
-    high_vol_acc = (y_pred[high_vol_mask] == y_lr[high_vol_mask]).mean()
-    low_vol_acc = (y_pred[low_vol_mask] == y_lr[low_vol_mask]).mean()
-    print(
-        f"    High volatility (positive): {high_vol_acc:.2%} ({int(high_vol_mask.sum())} samples)"
-    )
-    print(
-        f"    Low volatility (negative): {low_vol_acc:.2%} ({int(low_vol_mask.sum())} samples)"
-    )
-
-    # Filtered: only high-confidence predictions
-    print("\n  High-confidence predictions only (>=70% confidence):")
-    high_conf_mask = confidence >= 0.7
-    if int(high_conf_mask.sum()) > 0:
-        high_conf_acc = (y_pred[high_conf_mask] == y_lr[high_conf_mask]).mean()
-
-        mask_high = np.array(high_conf_mask & high_vol_mask)
-        mask_low = np.array(high_conf_mask & low_vol_mask)
-
-        high_conf_high_vol_acc = (
-            (y_pred[mask_high] == y_lr[mask_high]).mean()
-            if int(mask_high.sum()) > 0
-            else 0.0
-        )
-        high_conf_low_vol_acc = (
-            (y_pred[mask_low] == y_lr[mask_low]).mean()
-            if int(mask_low.sum()) > 0
-            else 0.0
-        )
-
-        print(f"    Overall: {high_conf_acc:.2%} ({int(high_conf_mask.sum())} samples)")
-        print(f"    High volatility: {high_conf_high_vol_acc:.2%}")
-        print(f"    Low volatility: {high_conf_low_vol_acc:.2%}")
+    # Analyze with detailed accuracy tracker
+    lr_tracker = analyze_model_accuracy(y_lr, y_proba[:, 1], "LOGISTIC REGRESSION")
 
     lr_path = MODEL_PATH.replace(".pt", "_lr.pkl")
     with open(lr_path, "wb") as f:
@@ -839,11 +1057,11 @@ def main():
     # ============================================================
     # RANDOM FOREST
     # ============================================================
-    print("\n[Bonus] Training Random Forest...")
+    print("\n" + "=" * 60)
+    print("  RANDOM FOREST EVALUATION")
+    print("=" * 60)
 
-    X_train = (
-        X_lr  # Use full dataset since RF handles it internally via cross_val_predict
-    )
+    X_train = X_lr
     y_train_val = y_lr
 
     rf_model = RandomForestClassifier(
@@ -864,36 +1082,10 @@ def main():
     rf_confidence = np.abs(rf_proba[:, 1] - 0.5) * 2
 
     rf_overall_acc = (rf_pred == y_lr).mean()
-    print(f"  RF Overall Accuracy: {rf_overall_acc:.2%}")
+    print(f"\n  Overall Accuracy: {rf_overall_acc:.2%}")
 
-    print("  Accuracy by confidence threshold:")
-    for threshold in [0.3, 0.4, 0.5, 0.6, 0.7, 0.8]:
-        mask = rf_confidence >= threshold
-        if int(mask.sum()) > 0:
-            acc = (rf_pred[mask] == y_lr[mask]).mean()
-            print(
-                f"    >= {threshold:.0%} confidence: {acc:.2%} ({int(mask.sum())} samples)"
-            )
-
-    print("  Accuracy by actual class:")
-    rf_high_vol_acc = (rf_pred[high_vol_mask] == y_lr[high_vol_mask]).mean()
-    rf_low_vol_acc = (rf_pred[low_vol_mask] == y_lr[low_vol_mask]).mean()
-    print(
-        f"    High volatility: {rf_high_vol_acc:.2%} ({int(high_vol_mask.sum())} samples)"
-    )
-    print(
-        f"    Low volatility: {rf_low_vol_acc:.2%} ({int(low_vol_mask.sum())} samples)"
-    )
-
-    # RF high confidence
-    rf_high_conf_mask = rf_confidence >= 0.7
-    if int(rf_high_conf_mask.sum()) > 0:
-        rf_high_conf_acc = (
-            rf_pred[rf_high_conf_mask] == y_lr[rf_high_conf_mask]
-        ).mean()
-        print(
-            f"  RF High-confidence (>=70%): {rf_high_conf_acc:.2%} ({int(rf_high_conf_mask.sum())} samples)"
-        )
+    # Detailed accuracy tracking
+    rf_tracker = analyze_model_accuracy(y_lr, rf_proba[:, 1], "RANDOM FOREST")
 
     rf_path = MODEL_PATH.replace(".pt", "_rf.pkl")
     with open(rf_path, "wb") as f:
@@ -903,7 +1095,9 @@ def main():
     # ============================================================
     # GRADIENT BOOSTING
     # ============================================================
-    print("\n[Bonus] Training Gradient Boosting...")
+    print("\n" + "=" * 60)
+    print("  GRADIENT BOOSTING EVALUATION")
+    print("=" * 60)
 
     gb_model = GradientBoostingClassifier(
         n_estimators=150,
@@ -921,41 +1115,53 @@ def main():
     gb_confidence = np.abs(gb_proba[:, 1] - 0.5) * 2
 
     gb_overall_acc = (gb_pred == y_lr).mean()
-    print(f"  GB Overall Accuracy: {gb_overall_acc:.2%}")
+    print(f"\n  Overall Accuracy: {gb_overall_acc:.2%}")
 
-    print("  Accuracy by confidence threshold:")
-    for threshold in [0.3, 0.4, 0.5, 0.6, 0.7, 0.8]:
-        mask = gb_confidence >= threshold
-        if int(mask.sum()) > 0:
-            acc = (gb_pred[mask] == y_lr[mask]).mean()
-            print(
-                f"    >= {threshold:.0%} confidence: {acc:.2%} ({int(mask.sum())} samples)"
-            )
-
-    print("  Accuracy by actual class:")
-    gb_high_vol_acc = (gb_pred[high_vol_mask] == y_lr[high_vol_mask]).mean()
-    gb_low_vol_acc = (gb_pred[low_vol_mask] == y_lr[low_vol_mask]).mean()
-    print(
-        f"    High volatility: {gb_high_vol_acc:.2%} ({int(high_vol_mask.sum())} samples)"
-    )
-    print(
-        f"    Low volatility: {gb_low_vol_acc:.2%} ({int(low_vol_mask.sum())} samples)"
-    )
-
-    # GB high confidence
-    gb_high_conf_mask = gb_confidence >= 0.7
-    if int(gb_high_conf_mask.sum()) > 0:
-        gb_high_conf_acc = (
-            gb_pred[gb_high_conf_mask] == y_lr[gb_high_conf_mask]
-        ).mean()
-        print(
-            f"  GB High-confidence (>=70%): {gb_high_conf_acc:.2%} ({int(gb_high_conf_mask.sum())} samples)"
-        )
+    # Detailed accuracy tracking
+    gb_tracker = analyze_model_accuracy(y_lr, gb_proba[:, 1], "GRADIENT BOOSTING")
 
     gb_path = MODEL_PATH.replace(".pt", "_gb.pkl")
     with open(gb_path, "wb") as f:
         pickle.dump(gb_model, f)
     print(f"  GB model saved to: {gb_path}")
+
+    # ============================================================
+    # MODEL COMPARISON SUMMARY
+    # ============================================================
+    print("\n" + "=" * 60)
+    print("  BLOCKING RELIABILITY COMPARISON")
+    print("=" * 60)
+    print("\n  Which model is best at predicting LOW vol (for blocking)?")
+    print("\n  Model              | High-Conf Blocking Accuracy | # of Block Signals")
+    print("  " + "-" * 65)
+
+    models_data = [
+        ("Logistic Regression", lr_tracker),
+        ("Random Forest", rf_tracker),
+        ("Gradient Boosting", gb_tracker),
+    ]
+
+    best_model = None
+    best_accuracy = 0
+
+    for name, tracker in models_data:
+        stats = tracker.summary_stats()
+        acc = stats["high_conf_blocking_accuracy"]
+        count = stats["high_conf_blocking_count"]
+        marker = " ← BEST" if acc > best_accuracy and count > 0 else ""
+        print(f"  {name:<20} | {acc:5.1f}%{'':<18} | {count:>5}{marker}")
+        if acc > best_accuracy and count > 0:
+            best_accuracy = acc
+            best_model = name
+
+    if best_model:
+        print(f"\n  Recommendation: Use {best_model} for blocking trades")
+        if best_accuracy >= 70:
+            print(f"  → Blocking is RELIABLE ({best_accuracy:.1f}% accuracy)")
+        elif best_accuracy >= 50:
+            print(f"  → Blocking is UNCERTAIN ({best_accuracy:.1f}% accuracy)")
+        else:
+            print(f"  → Blocking may not be effective ({best_accuracy:.1f}% accuracy)")
 
     # Save
     print("\n[4/4] Saving model...")
