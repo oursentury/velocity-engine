@@ -783,49 +783,33 @@ fn build_summary(book: &OrderBook) -> BookSummary {
 /// | `Heartbeat`          | DEBUG | Exchange, timestamp                            |
 fn log_event(event: &MarketEvent, summary: &Option<BookSummary>, key: &str) {
     match event {
-        // Snapshots are always notable — log at INFO with book metrics.
+        // Only log snapshots - skip deltas and regular trades to reduce log size
         MarketEvent::BookSnapshot(snap) => {
             if let Some(s) = summary {
-                info!(
-                    "[snapshot/{key}] seq={} mid={:.2} spread={:.4} \
-                     ask_qty={:.4} bid_qty={:.4}",
+                debug!(
+                    "[snapshot/{key}] seq={} mid={:.2}",
                     snap.seq,
                     s.mid_price.unwrap_or(0.0),
-                    s.spread.unwrap_or(0.0),
-                    s.passive_ask_qty,
-                    s.passive_bid_qty,
                 );
             }
         }
 
-        // Deltas are high-frequency; DEBUG keeps the log readable.
-        MarketEvent::BookDelta(delta) => {
-            debug!(
-                "[delta/{key}] seq={}->{} bids_changed={} asks_changed={}",
-                delta.prev_seq,
-                delta.seq,
-                delta.bids.len(),
-                delta.asks.len(),
-            );
-        }
+        // Skip delta logging - too verbose
+        MarketEvent::BookDelta(_delta) => {}
 
-        // Block trades get INFO; regular trades stay at DEBUG.
+        // Skip regular trade logging - only log block trades if needed
         MarketEvent::Trade(trade) => {
-            let side_str = match trade.side {
-                Side::Buy => "BUY ",
-                Side::Sell => "SELL",
-            };
             if trade.is_block_trade {
+                let side_str = match trade.side {
+                    Side::Buy => "BUY ",
+                    Side::Sell => "SELL",
+                };
                 info!(
                     "[trade/{key}] *** BLOCK *** {side_str} {} @ {} id={}",
                     trade.qty, trade.price, trade.trade_id
                 );
-            } else {
-                debug!(
-                    "[trade/{key}] {side_str} {} @ {} id={}",
-                    trade.qty, trade.price, trade.trade_id
-                );
             }
+            // Regular trades not logged
         }
 
         MarketEvent::FeedReconnected { symbol, .. } => {
@@ -835,8 +819,8 @@ fn log_event(event: &MarketEvent, summary: &Option<BookSummary>, key: &str) {
             );
         }
 
-        MarketEvent::Heartbeat { ts, .. } => {
-            debug!("[heartbeat/{key}] ts={ts}");
+        MarketEvent::Heartbeat { .. } => {
+            // Skip heartbeat logging - too frequent
         }
     }
 }
@@ -878,13 +862,14 @@ fn setup_logging_and_bus(
     let file_appender = tracing_appender::rolling::never(log_dir, "provider.log");
     let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
 
-    // File layer: only our app's DEBUG logs
+    // File layer: only WARN and above to reduce log size
+    // Provider events are too verbose for file logging
     let file_layer = fmt::layer()
         .with_writer(non_blocking)
         .with_ansi(false)
         .with_target(true)
         .with_thread_ids(false)
-        .with_filter(EnvFilter::new("aggression_velocity_engine=debug"));
+        .with_filter(EnvFilter::new("aggression_velocity_engine=warn"));
 
     // Stdout layer: INFO and above, with ANSI colour for terminals.
     // Only show INFO from our crate, suppress noisy external crates.

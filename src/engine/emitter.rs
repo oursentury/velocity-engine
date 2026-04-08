@@ -88,6 +88,9 @@ pub const DEFAULT_THIN_NOTIONAL: f64 = 20000.0;
 /// Prevents exits on minor corrections.
 pub const DEFAULT_EXIT_IMBALANCE_THRESHOLD: f64 = 0.75;
 
+/// Hard take profit as a fraction of entry price. E.g. 0.01 = 1% TP.
+pub const DEFAULT_HARD_TP_PCT: f64 = 0.01;
+
 /// Min multiplier: our side mid-book notional must be this much larger than opposing side. Default: 1.2.
 pub const DEFAULT_WALL_IMBALANCE_MULTIPLIER: f64 = 0.8;
 
@@ -174,6 +177,9 @@ pub struct EmitterConfig {
     /// Take profit as a fraction of entry price. E.g. 0.015 = 1.5% profit target.
     pub take_profit_pct: f64,
 
+    /// Hard take profit as a fraction of entry price. E.g. 0.01 = 1% TP.
+    pub hard_tp_pct: f64,
+
     /// Min opposing imbalance to trigger exit [0.0, 1.0]. Default: 0.75.
     pub exit_imbalance_threshold: f64,
 
@@ -206,8 +212,9 @@ impl Default for EmitterConfig {
             num_windows: 6,
             thin_notional: DEFAULT_THIN_NOTIONAL,
             wall_imbalance_multiplier: DEFAULT_WALL_IMBALANCE_MULTIPLIER,
-            stop_loss_pct: 0.005,
-            take_profit_pct: 0.5,
+            stop_loss_pct: 0.01,    // 1%
+            take_profit_pct: 0.015, // 1.5% (matches volatility threshold)
+            hard_tp_pct: DEFAULT_HARD_TP_PCT,
             exit_imbalance_threshold: DEFAULT_EXIT_IMBALANCE_THRESHOLD,
             symbol: Symbol::from("SOLUSDT"),
             exchange: crate::provider::providertypes::Exchange::Bybit,
@@ -718,41 +725,43 @@ impl SignalEmitter {
             return None;
         }
 
-        // Check wall ratio: opposing wall must be 1.2x larger than our wall
-        let wall_ratio_ok = if let Some(book) = state.book.as_ref() {
-            let (our_wall, opposing_wall) = match position.side {
-                Side::Buy => (book.mid_bid_notional, book.mid_ask_notional),
-                Side::Sell => (book.mid_ask_notional, book.mid_bid_notional),
+        // HARD TP: Check if price has reached take profit target
+        if let Some(mid) = book.mid_price {
+            let tp_target = match position.side {
+                Side::Buy => position.entry_price * (1.0 + self.config.hard_tp_pct),
+                Side::Sell => position.entry_price * (1.0 - self.config.hard_tp_pct),
             };
 
-            if opposing_wall > 0.0 && our_wall > 0.0 {
-                let ratio = opposing_wall / our_wall;
+            let tp_reached = match position.side {
+                Side::Buy => mid >= tp_target,
+                Side::Sell => mid <= tp_target,
+            };
+
+            if tp_reached {
                 debug!(
-                    "[emitter] exit check: wall_ratio={:.2}x (opposing={:.0}, our={:.0})",
-                    ratio, opposing_wall, our_wall
+                    "[emitter] exit: HARD TP reached at {:.2} (target: {:.2})",
+                    mid, tp_target
                 );
-                ratio > 1.2
-            } else {
-                false
+                return self.emit_exit(state, ExitReason::TakeProfit);
             }
-        } else {
-            false
-        };
+        }
 
         // Check 90s window for opposing dominance (the "canary" window)
-        // This window flips before longer windows, giving earlier warning
-        let window_90s = state.windows.get(&90);
+        let window_90s = state.windows.get(&190);
 
+        // Check wall deterioration: opposing wall growing larger than our wall
         let wall_deteriorated = if let Some(book) = state.book.as_ref() {
             let (our_wall, opposing_wall) = match position.side {
                 Side::Buy => (book.mid_bid_notional, book.mid_ask_notional),
                 Side::Sell => (book.mid_ask_notional, book.mid_bid_notional),
             };
-            // Wall is deteriorating when opposing wall is growing larger relative to ours
-            // Exit if opposing wall is now bigger than ours (ratio < 1.0)
             if opposing_wall > 0.0 && our_wall > 0.0 {
-                let current_ratio = our_wall / opposing_wall;
-                current_ratio < 1.0 // Our wall is smaller than opposing
+                let ratio = our_wall / opposing_wall;
+                debug!(
+                    "[emitter] exit check: wall_ratio={:.2}x (our={:.0}, opposing={:.0})",
+                    ratio, our_wall, opposing_wall
+                );
+                ratio < 1.0 // Opposing wall is bigger than ours
             } else {
                 false
             }
@@ -773,7 +782,7 @@ impl SignalEmitter {
         // Exit if 90s window flips AND wall has deteriorated
         // This catches reversals early: momentum shift + liquidity shift
         if opposing_90s && wall_deteriorated {
-            debug!("[emitter] exit: 90s window flipped AND wall deteriorated (wall_ratio < 1.0)");
+            debug!("[emitter] exit: 90s window flipped AND wall deteriorated");
             return self.emit_exit(state, ExitReason::OpposingSide);
         } else if opposing_90s {
             debug!(
@@ -782,46 +791,6 @@ impl SignalEmitter {
             );
         } else if wall_deteriorated {
             debug!("[emitter] exit check: wall deteriorated but 90s window not opposing");
-        }
-
-        // Check primary (longest) window for opposing dominance as fallback
-        let primary_window = state.windows.values().max_by_key(|w| w.duration_secs);
-
-        if let Some(primary) = primary_window {
-            let opposing_side = position.side.opposite();
-            let is_opposing_dominant = primary.dominant_side == Some(opposing_side)
-                && primary.net_imbalance.abs() > self.config.exit_imbalance_threshold
-                && primary.total_count >= parser_config.min_trades
-                && primary.total_qty >= parser_config.min_window_qty;
-
-            // Only exit on primary if wall has significantly deteriorated (ratio < 0.8)
-            let strong_wall_deterioration = if let Some(book) = state.book.as_ref() {
-                let (our_wall, opposing_wall) = match position.side {
-                    Side::Buy => (book.mid_bid_notional, book.mid_ask_notional),
-                    Side::Sell => (book.mid_ask_notional, book.mid_bid_notional),
-                };
-                if opposing_wall > 0.0 && our_wall > 0.0 {
-                    opposing_wall / our_wall > 1.25 // Opposing is 25% bigger
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-
-            if strong_wall_deterioration && is_opposing_dominant {
-                debug!(
-                    "[emitter] exit: wall_ratio > 1.25x AND primary {}s window has strong opposing {}",
-                    primary.duration_secs,
-                    opposing_side.debug_name()
-                );
-                return self.emit_exit(state, ExitReason::OpposingSide);
-            } else if is_opposing_dominant {
-                debug!(
-                    "[emitter] exit check: primary {}s window opposing but wall_ratio_ok={}",
-                    primary.duration_secs, strong_wall_deterioration
-                );
-            }
         }
 
         None

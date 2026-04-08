@@ -281,15 +281,36 @@ def analyze_model_accuracy(
 # CONFIG
 # ============================================================
 BYBIT_API_URL = "https://api.bybit.com"
-SYMBOL = "SOLUSDT"
+# Override with environment variable: export SYMBOL=FARTCOINUSDT
+import os
+
+SYMBOL = os.environ.get("SYMBOL", "TACUSDT")
 INTERVAL = "15"  # 15min candles for granular data
 VOLATILITY_THRESHOLD_PCT = 1.5  # 1.5% range = high volatility
 LOOKAHEAD_HOURS = 1  # Predict next 1 hour instead of 2
 TRAIN_START_DATE = "2024-01-01"
-MODEL_PATH = "sol_model_weights_v2.pt"
-SCALER_PATH = "sol_scaler_v2.pkl"
-FEATURE_CONFIG_PATH = "sol_feature_config_v2.pkl"
-DATA_CACHE_PATH = "sol_candles.csv"  # Cache fetched candles
+
+
+# Model paths auto-generated based on symbol
+def get_model_path(prefix):
+    symbol_lower = SYMBOL.lower().replace("usdt", "")
+    return f"{symbol_lower}_model_weights_v2.pt"
+
+
+def get_scaler_path():
+    symbol_lower = SYMBOL.lower().replace("usdt", "")
+    return f"{symbol_lower}_scaler_v2.pkl"
+
+
+def get_config_path():
+    symbol_lower = SYMBOL.lower().replace("usdt", "")
+    return f"{symbol_lower}_feature_config_v2.pkl"
+
+
+MODEL_PATH = get_model_path("nn")
+SCALER_PATH = get_scaler_path()
+FEATURE_CONFIG_PATH = get_config_path()
+DATA_CACHE_PATH = f"{SYMBOL.lower()}_candles.csv"  # Cache fetched candles
 
 # Hyperparameters
 HIDDEN_DIM = 256
@@ -849,8 +870,12 @@ def train_model(
 # ============================================================
 def main():
     print("=" * 60)
-    print("VOLATILITY OBSERVER MODEL TRAINING")
+    print(f"VOLATILITY OBSERVER MODEL TRAINING - {SYMBOL}")
     print("=" * 60)
+    print(f"\nSymbol: {SYMBOL}")
+    print(f"Model output: {MODEL_PATH}")
+    print(f"Scaler output: {SCALER_PATH}")
+    print(f"Config output: {FEATURE_CONFIG_PATH}")
 
     # Check for CUDA
     device = "cuda" if torch.cuda.is_available() else "cpu"

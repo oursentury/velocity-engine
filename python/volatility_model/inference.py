@@ -18,13 +18,25 @@ import torch.nn as nn
 from sklearn.preprocessing import StandardScaler
 
 # Paths (same directory as this script)
-MODEL_PATH = "sol_model_weights_lr.pkl"  # LR model
-SCALER_PATH = "sol_scaler.pkl"
-FEATURE_CONFIG_PATH = "sol_feature_config.pkl"
+# Override with environment variable: export SYMBOL=FARTCOINUSDT
+import os
+
+SYMBOL = os.environ.get("SYMBOL", "SOLUSDT")
+
+
+def get_model_paths():
+    symbol_lower = SYMBOL.lower().replace("usdt", "")
+    return (
+        f"{symbol_lower}_model_weights_v2_rf.pkl",
+        f"{symbol_lower}_scaler_v2.pkl",
+        f"{symbol_lower}_feature_config_v2.pkl",
+    )
+
+
+MODEL_PATH, SCALER_PATH, FEATURE_CONFIG_PATH = get_model_paths()
 
 # API
 BYBIT_API_URL = "https://api.bybit.com"
-SYMBOL = "SOLUSDT"
 INTERVAL = "15"
 
 # Simple cache for predictions (5 min TTL)
@@ -288,13 +300,21 @@ class VolatilityObserver:
         import os
         from sklearn.ensemble import RandomForestClassifier
 
-        # Use Random Forest v2 model (best for blocking: 66.9% accuracy)
-        model_path = os.path.join(self.model_dir, "sol_model_weights_v2_rf.pkl")
-        scaler_path = os.path.join(self.model_dir, "sol_scaler_v2.pkl")
-        config_path = os.path.join(self.model_dir, "sol_feature_config_v2.pkl")
+        # Use symbol-specific model paths
+        symbol_lower = SYMBOL.lower().replace("usdt", "")
+        model_path = os.path.join(
+            self.model_dir, f"{symbol_lower}_model_weights_v2_rf.pkl"
+        )
+        scaler_path = os.path.join(self.model_dir, f"{symbol_lower}_scaler_v2.pkl")
+        config_path = os.path.join(
+            self.model_dir, f"{symbol_lower}_feature_config_v2.pkl"
+        )
 
         if not all(os.path.exists(p) for p in [model_path, scaler_path, config_path]):
-            print("Model files not found. Run train.py first.", file=sys.stderr)
+            print(
+                f"Model files not found for {SYMBOL}. Run train.py with SYMBOL={SYMBOL}",
+                file=sys.stderr,
+            )
             return False
 
         # Load config
@@ -310,7 +330,9 @@ class VolatilityObserver:
         try:
             with open(model_path, "rb") as f:
                 self.lr_model = pickle.load(f)
-            print(f"VolatilityObserver (Random Forest v2) loaded successfully")
+            print(
+                f"VolatilityObserver (Random Forest v2 for {SYMBOL}) loaded successfully"
+            )
         except Exception as e:
             print(f"Failed to load model: {e}", file=sys.stderr)
             self.lr_model = None

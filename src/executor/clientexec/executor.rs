@@ -65,6 +65,11 @@ impl ExecutorConfig {
         let symbol = std::env::var("SYMBOL").unwrap_or_else(|_| "SOLUSDT".to_string());
         let log_dir = std::env::var("LOG_DIR").unwrap_or_else(|_| "outputs".to_string());
 
+        let stop_loss_pct = std::env::var("STOP_LOSS_PCT")
+            .unwrap_or_else(|_| "0.01".to_string())
+            .parse::<f64>()
+            .unwrap_or(0.01);
+
         let (api_key, api_secret) = if testnet {
             (
                 std::env::var("BYBIT_DEMO_KEY").unwrap_or_default(),
@@ -83,7 +88,10 @@ impl ExecutorConfig {
             testnet,
             api_key,
             api_secret,
-            risk: RiskConfig::default(),
+            risk: RiskConfig {
+                stop_loss_pct,
+                ..RiskConfig::default()
+            },
             log_dir,
             max_order_qty: 1.0,
             default_qty: 0.01,
@@ -125,6 +133,7 @@ pub struct Order {
     pub qty: Qty,
     pub price: Option<Price>,
     pub stop_loss_price: Option<Price>,
+    pub take_profit_price: Option<Price>,
     pub status: OrderStatus,
     pub submitted_at: TsSec,
     pub updated_at: TsSec,
@@ -144,6 +153,7 @@ impl Order {
             qty,
             price: None,
             stop_loss_price: None,
+            take_profit_price: None,
             status: OrderStatus::Pending,
             submitted_at: now,
             updated_at: now,
@@ -154,6 +164,11 @@ impl Order {
 
     pub fn with_stop_loss(mut self, stop_loss_price: Price) -> Self {
         self.stop_loss_price = Some(stop_loss_price);
+        self
+    }
+
+    pub fn with_take_profit(mut self, take_profit_price: Price) -> Self {
+        self.take_profit_price = Some(take_profit_price);
         self
     }
 }
@@ -606,20 +621,22 @@ impl Executor {
         // Drop positions lock before making HTTP call
         drop(positions_guard);
 
-        // Create order with stop loss if provided
+        // Create order with stop loss and take profit if provided
         let mut order = Order::new_market(self.config.symbol.clone(), signal.side.into(), qty);
         if let Some(sl_price) = signal.stop_loss {
             order = order.with_stop_loss(sl_price);
-            info!(
-                "[executor] submitting entry order | id={} side={:?} qty={} stop_loss={:.2}",
-                order.client_order_id, order.side, order.qty, sl_price
-            );
-        } else {
-            info!(
-                "[executor] submitting entry order | id={} side={:?} qty={}",
-                order.client_order_id, order.side, order.qty
-            );
         }
+        if let Some(tp_price) = signal.take_profit {
+            order = order.with_take_profit(tp_price);
+        }
+        info!(
+            "[executor] submitting entry order | id={} side={:?} qty={} stop_loss={:.2} take_profit={:.2}",
+            order.client_order_id, 
+            order.side, 
+            order.qty,
+            signal.stop_loss.unwrap_or(0.0),
+            signal.take_profit.unwrap_or(0.0)
+        );
 
         let res = match self.place_order_with_retry(&order, 3).await {
             Ok(filled) => {

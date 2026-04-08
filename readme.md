@@ -203,9 +203,22 @@ TESTNET=true BYBIT_DEMO_KEY=xxx BYBIT_DEMO_SECRET=xxx cargo run
 # Production
 cargo run
 
-# Custom symbol
-SYMBOL=BTCUSDT cargo run
+# Symbol selection (default: SOLUSDT)
+SYMBOL=FARTCOINUSDT cargo run  # High volatility memecoin
+SYMBOL=TACUSDT cargo run       # Medium-high volatility
+SYMBOL=EULUSDT cargo run      # Medium volatility
+SYMBOL=SOLUSDT cargo run      # Default
 ```
+
+**Recommended symbols for volatility strategy:**
+| Symbol | Volatility | Notes |
+|--------|------------|-------|
+| FARTCOINUSDT | High | Best for aggressive volatility capture |
+| TACUSDT | Medium-High | Good balance |
+| EULUSDT | Medium | More stable, fewer signals |
+| SOLUSDT | Medium | Default, well-traded |
+
+**Note:** Volatility model should be trained separately for each symbol. See `python/volatility_model/README.md`.
 
 Without API keys, the executor runs in **signal-only mode** — signals are generated and logged but no orders are placed.
 

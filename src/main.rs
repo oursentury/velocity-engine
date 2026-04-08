@@ -57,9 +57,9 @@ use tokio::sync::{Mutex, broadcast};
 use tracing::{debug, error, info, warn};
 
 use crate::engine::emitter::{
-    DEFAULT_EXIT_WINDOW_SECS, DEFAULT_LOSS_COOLDOWN_SECS, DEFAULT_MAX_CONSOLIDATION_SECS,
-    DEFAULT_PRIMARY_WINDOW_SECS, DEFAULT_THIN_NOTIONAL, DEFAULT_WALL_IMBALANCE_MULTIPLIER,
-    EmitterConfig, Position as EmitterPosition, SignalEmitter,
+    DEFAULT_EXIT_WINDOW_SECS, DEFAULT_HARD_TP_PCT, DEFAULT_LOSS_COOLDOWN_SECS,
+    DEFAULT_MAX_CONSOLIDATION_SECS, DEFAULT_PRIMARY_WINDOW_SECS, DEFAULT_THIN_NOTIONAL,
+    DEFAULT_WALL_IMBALANCE_MULTIPLIER, EmitterConfig, Position as EmitterPosition, SignalEmitter,
 };
 use crate::engine::parser::{FlowParser, ParserConfig};
 use crate::engine::types::{SignalType, StrategySignal};
@@ -339,6 +339,8 @@ struct VolatilityObserver {
     pending_predictions: Vec<StoredPrediction>,
     /// Accuracy tracking
     accuracy_tracker: AccuracyTracker,
+    /// Disable volatility blocking (for always-volatile symbols like TAC)
+    disable_blocking: bool,
 }
 
 impl VolatilityObserver {
@@ -364,6 +366,10 @@ impl VolatilityObserver {
             completed_candles: Vec::with_capacity(100),
             pending_predictions: Vec::with_capacity(50),
             accuracy_tracker: AccuracyTracker::new(),
+            disable_blocking: std::env::var("DISABLE_BLOCKING")
+                .unwrap_or_else(|_| "false".to_string())
+                .trim()
+                .eq_ignore_ascii_case("true"),
         }
     }
 
@@ -488,6 +494,10 @@ impl VolatilityObserver {
     }
 
     async fn should_block_trades(&mut self) -> bool {
+        if self.disable_blocking {
+            return false;
+        }
+
         if !self.initialized {
             debug!("[volatility] not initialized, allowing trades");
             return false;
@@ -739,7 +749,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ── Engine setup ──────────────────────────────────────────────
     let parser_config = ParserConfig {
         // 15s, 30s, 60s, 90s, 180s, 270s, 360s windows (3x scaling for 15-min candles)
-        window_durations: vec![15, 30, 60, 90, 180, 270, 360],
+        window_durations: vec![15, 30, 60, 90, 99, 190, 270, 360],
         dominance_threshold: DEFAULT_DOMINANCE_THRESHOLD,
         min_trades: DEFAULT_MIN_TRADES,
         min_window_qty: DEFAULT_MIN_WINDOW_QTY,
@@ -769,6 +779,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         wall_imbalance_multiplier: DEFAULT_WALL_IMBALANCE_MULTIPLIER,
         stop_loss_pct: exec_config.risk.stop_loss_pct,
         take_profit_pct: 0.015,
+        hard_tp_pct: DEFAULT_HARD_TP_PCT,
         exit_imbalance_threshold: 0.75,
         symbol: Symbol::from(symbol.as_str()),
         exchange: Exchange::Bybit,

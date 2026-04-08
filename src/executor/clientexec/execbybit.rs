@@ -309,6 +309,11 @@ impl BybitClient {
             body["stopLoss"] = serde_json::json!(sl_price.to_string());
         }
 
+        // Add take profit if specified
+        if let Some(tp_price) = order.take_profit_price {
+            body["takeProfit"] = serde_json::json!(tp_price.to_string());
+        }
+
         // Serialise to the exact string that will be sent in the body.
         let body_str = serde_json::to_string(&body)
             .map_err(|e| ExecutorError::ExchangeError(format!("JSON serialise: {e}")))?;
