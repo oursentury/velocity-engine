@@ -172,7 +172,7 @@ pub struct ExecutorConfig {
 | `max_daily_loss` | −500 USDT | Stop if daily PnL drops below this |
 | `max_daily_trades` | 20 | Max trades per UTC day |
 | `min_equity` | 50 USDT | Min equity before halting |
-| `stop_loss_pct` | 0.02 | Per-trade stop loss (2%) |
+| `stop_loss_pct` | 0.01 | Per-trade stop loss (1%) |
 | `daily_loss_limit_active` | `true` | Toggle loss limits |
 
 ## Running

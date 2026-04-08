@@ -188,6 +188,9 @@ pub struct ParsedState {
     /// Whether the book is stale (feed disconnected/reconnecting).
     pub is_stale: bool,
 
+    /// Time until which reconnect warmup is active (windows refilling).
+    pub reconnect_warmup_until: Option<Instant>,
+
     /// Stats for each tracked window duration, keyed by duration in seconds.
     pub windows: std::collections::HashMap<u64, WindowStats>,
 
@@ -209,10 +212,22 @@ impl Default for ParsedState {
             symbol: Symbol::from("UNKNOWN"),
             book: None,
             is_stale: false,
+            reconnect_warmup_until: None,
             windows: std::collections::HashMap::new(),
             primary_signal: None,
             last_trade_ts: None,
             updated_at: Instant::now(),
+        }
+    }
+}
+
+impl ParsedState {
+    /// Check if currently in reconnect warmup period.
+    pub fn is_in_reconnect_warmup(&self) -> bool {
+        if let Some(until) = self.reconnect_warmup_until {
+            Instant::now() < until
+        } else {
+            false
         }
     }
 }
@@ -383,18 +398,22 @@ impl FlowParser {
     }
 
     /// Mark the state as stale (feed disconnected).
-    /// This clears trade windows to prevent stale signal generation.
+    /// Does NOT clear windows - keeps trade history to avoid misleading imbalance on reconnect.
     #[inline]
     pub fn mark_stale(&mut self) {
         self.state.is_stale = true;
-        self.state.windows.clear();
         self.state.primary_signal = None;
     }
 
     /// Mark the state as fresh (snapshot received after reconnect).
+    /// Starts reconnect warmup period to allow windows to refill.
     #[inline]
     pub fn mark_fresh(&mut self) {
         self.state.is_stale = false;
+        self.state.reconnect_warmup_until = Some(
+            Instant::now()
+                + Duration::from_secs(*self.config.window_durations.iter().max().unwrap_or(&120)),
+        );
     }
 
     /// Check if state is stale.

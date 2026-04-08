@@ -62,7 +62,7 @@ impl Default for RiskConfig {
             max_notional_per_trade: 10_000.0,
             daily_loss_limit_active: true,
             max_open_positions: 1,
-            stop_loss_pct: 0.02,
+            stop_loss_pct: 0.01, // 1% stop loss (half of previous 2%)
         }
     }
 }

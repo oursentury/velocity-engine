@@ -83,9 +83,9 @@ const BYBIT_API_TESTNET: &str = "https://api-demo.bybit.com";
 /// Receive-window in milliseconds.
 ///
 /// Bybit rejects requests whose server-side timestamp differs from
-/// `X-BAPI-TIMESTAMP` by more than this value.  10000 ms provides
+/// `X-BAPI-TIMESTAMP` by more than this value.  30000 ms provides
 /// tolerance for network latency and clock drift.
-const RECV_WINDOW: u64 = 10000;
+const RECV_WINDOW: u64 = 30000;
 
 // ────────────────────────────────────────────────────────────────
 //  BybitClient
@@ -302,6 +302,11 @@ impl BybitClient {
 
         if let Some(price) = order.price {
             body["price"] = serde_json::json!(price.to_string());
+        }
+
+        // Add stop loss if specified
+        if let Some(sl_price) = order.stop_loss_price {
+            body["stopLoss"] = serde_json::json!(sl_price.to_string());
         }
 
         // Serialise to the exact string that will be sent in the body.

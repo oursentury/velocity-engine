@@ -124,6 +124,7 @@ pub struct Order {
     pub order_type: OrderType,
     pub qty: Qty,
     pub price: Option<Price>,
+    pub stop_loss_price: Option<Price>,
     pub status: OrderStatus,
     pub submitted_at: TsSec,
     pub updated_at: TsSec,
@@ -142,12 +143,18 @@ impl Order {
             order_type: OrderType::Market,
             qty,
             price: None,
+            stop_loss_price: None,
             status: OrderStatus::Pending,
             submitted_at: now,
             updated_at: now,
             filled_qty: 0.0,
             avg_fill_price: None,
         }
+    }
+
+    pub fn with_stop_loss(mut self, stop_loss_price: Price) -> Self {
+        self.stop_loss_price = Some(stop_loss_price);
+        self
     }
 }
 
@@ -599,12 +606,20 @@ impl Executor {
         // Drop positions lock before making HTTP call
         drop(positions_guard);
 
-        let order = Order::new_market(self.config.symbol.clone(), signal.side.into(), qty);
-
-        info!(
-            "[executor] submitting entry order | id={} side={:?} qty={}",
-            order.client_order_id, order.side, order.qty
-        );
+        // Create order with stop loss if provided
+        let mut order = Order::new_market(self.config.symbol.clone(), signal.side.into(), qty);
+        if let Some(sl_price) = signal.stop_loss {
+            order = order.with_stop_loss(sl_price);
+            info!(
+                "[executor] submitting entry order | id={} side={:?} qty={} stop_loss={:.2}",
+                order.client_order_id, order.side, order.qty, sl_price
+            );
+        } else {
+            info!(
+                "[executor] submitting entry order | id={} side={:?} qty={}",
+                order.client_order_id, order.side, order.qty
+            );
+        }
 
         let res = match self.place_order_with_retry(&order, 3).await {
             Ok(filled) => {

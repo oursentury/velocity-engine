@@ -70,6 +70,39 @@ use crate::provider::providertypes::{
     Exchange, MarketEvent, StreamTopic, SubscriptionRequest, Symbol,
 };
 
+/// Candle data for volatility model
+struct Candle {
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    volume: f64,
+    timestamp: u64,
+}
+
+impl Candle {
+    fn new(timestamp: u64) -> Self {
+        Self {
+            open: 0.0,
+            high: 0.0,
+            low: f64::MAX,
+            close: 0.0,
+            volume: 0.0,
+            timestamp,
+        }
+    }
+
+    fn update(&mut self, price: f64, volume: f64) {
+        if self.open == 0.0 {
+            self.open = price;
+        }
+        self.high = self.high.max(price);
+        self.low = self.low.min(price);
+        self.close = price;
+        self.volume += volume;
+    }
+}
+
 /// Volatility observer: uses async Python subprocess for non-blocking predictions
 struct VolatilityObserver {
     child: Option<tokio::process::Child>,
@@ -78,18 +111,31 @@ struct VolatilityObserver {
     check_interval_secs: u64,
     initialized: bool,
     wrapper_path: std::path::PathBuf,
+    /// Current candle being built (15-min periods)
+    current_candle: Candle,
+    candle_period_ms: u64,  // 15 mins = 900,000 ms
 }
 
 impl VolatilityObserver {
     fn new(manifest_dir: &std::path::Path) -> Self {
         let wrapper_path = manifest_dir.join("python/volatility_model/wrapper.py");
+        // 15-minute candle period in milliseconds
+        let candle_period_ms = 15 * 60 * 1000;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let candle_start = (now / candle_period_ms) * candle_period_ms;
+        
         Self {
             child: None,
             last_result: None,
             last_prediction_time: std::time::Instant::now(),
-            check_interval_secs: 60,  // Refresh every 60 seconds
+            check_interval_secs: 60,
             initialized: false,
             wrapper_path,
+            current_candle: Candle::new(candle_start),
+            candle_period_ms,
         }
     }
 
@@ -271,34 +317,54 @@ impl VolatilityObserver {
         }
     }
 
-    /// Update with price from order book - refreshes prediction periodically
-    async fn update_from_book(&mut self, mid_price: f64) {
-        use tokio::io::AsyncWriteExt;
+    /// Update with a trade - aggregates into candle and refreshes prediction periodically
+    async fn update_from_trade(&mut self, price: f64, volume: f64, trade_time_ms: u64) {
+        if self.child.is_none() || volume <= 0.0 {
+            return;
+        }
 
         // Check if we need to refresh prediction
-        if self.last_prediction_time.elapsed().as_secs() < self.check_interval_secs {
-            return;
+        let needs_refresh = self.last_prediction_time.elapsed().as_secs() >= self.check_interval_secs;
+
+        // Check if candle period has changed (new candle)
+        let current_period = trade_time_ms / self.candle_period_ms;
+        let candle_period = self.current_candle.timestamp / self.candle_period_ms;
+        let new_candle = current_period > candle_period;
+
+        // Update current candle
+        if new_candle {
+            // Start new candle
+            let new_timestamp = current_period * self.candle_period_ms;
+            self.current_candle = Candle::new(new_timestamp);
+            debug!("[volatility] new candle period started at {}", new_timestamp);
         }
+        self.current_candle.update(price, volume);
 
-        if self.child.is_none() {
-            return;
+        // Only refresh prediction when needed and we have candle data
+        if (needs_refresh || new_candle) && self.current_candle.volume > 0.0 {
+            self.send_candle_update().await;
         }
+    }
 
-        // Send candle-like update (timestamp, open, high, low, close, volume)
-        // Using approximate values from book data
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
+    /// Send current candle to Python model and update prediction
+    async fn send_candle_update(&mut self) {
+        use tokio::io::AsyncWriteExt;
 
+        let candle = &self.current_candle;
+        
         let cmd = format!(
-            "update {} {:.2} {:.2} {:.2} {:.2} {:.2}\n",
-            timestamp, mid_price, mid_price, mid_price, mid_price, 0.0
+            "update {} {:.4} {:.4} {:.4} {:.4} {:.4}\n",
+            candle.timestamp,
+            candle.open,
+            candle.high,
+            candle.low,
+            candle.close,
+            candle.volume
         );
 
         if let Some(ref mut child) = self.child {
             if let Err(e) = child.stdin.as_mut().unwrap().write_all(cmd.as_bytes()).await {
-                warn!("[volatility] failed to update with book: {}", e);
+                warn!("[volatility] failed to send candle: {}", e);
                 return;
             }
             if let Err(e) = child.stdin.as_mut().unwrap().flush().await {
@@ -321,7 +387,7 @@ impl VolatilityObserver {
                             self.last_result = Some((should_block, prob, conf));
                             self.last_prediction_time = std::time::Instant::now();
                             debug!(
-                                "[volatility] updated from book: prob={:.2} conf={:.2} -> block={}",
+                                "[volatility] updated: prob={:.2} conf={:.2} block={}",
                                 prob, conf, should_block
                             );
                         }
@@ -533,10 +599,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut sync_event_rx = sync_event_rx;
     info!("[main] subscribed, entering main loop...");
 
+    // Volatility prediction refresh timer (every 60 seconds)
+    let mut vol_refresh_interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
+
     info!("[main] engine and executor ready — watching for signals (Ctrl+C to exit)");
 
     loop {
         tokio::select! {
+            _ = vol_refresh_interval.tick() => {
+                // Periodically refresh volatility prediction
+                volatility_observer.refresh_prediction().await;
+            }
             output = engine_rx.recv() => {
                 match output {
             Ok(data) => {
@@ -625,23 +698,21 @@ async fn process_event(
 
     parser.update(output);
 
-    // Always update volatility observer with candle data (if available)
-    // This keeps the prediction fresh with recent market data
-    if let Some(book) = &output.book {
-        if let Some(mid) = book.mid_price {
-            // Update with latest candle from the order book
-            // This helps the model stay current
-            volatility_observer.update_from_book(mid).await;
+    // Update volatility observer with trade data for candle aggregation
+    // This keeps the prediction fresh with real market data
+    if let MarketEvent::Trade(ref trade) = output.event {
+        if trade.qty > 0.0 && trade.price > 0.0 {
+            volatility_observer.update_from_trade(trade.price, trade.qty, trade.ts).await;
         }
     }
 
-    // Check volatility filter - block trades when low vol predicted
-    if volatility_observer.should_block_trades().await {
-        // Still continue to refresh prediction for next time
-        return;
-    }
-
     if let Some(signal) = emitter.evaluate(parser.state(), parser.config()) {
+        // Block entries (not exits) when low volatility is predicted
+        // Exits should always be allowed - we want to close positions
+        if signal.signal_type == SignalType::Entry && volatility_observer.should_block_trades().await {
+            debug!("[main] entry blocked by volatility filter");
+            return;
+        }
         info!(
             "[main] SIGNAL: {:?} side={:?} reason={:?}",
             signal.signal_type, signal.side, signal.reason

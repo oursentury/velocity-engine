@@ -463,6 +463,14 @@ async fn run_coordinator(
 ) {
     // One OrderBook per symbol, keyed by the normalised symbol string.
     let mut books: HashMap<String, OrderBook> = HashMap::new();
+    // Store latest book summary for periodic publishing
+    let mut latest_summaries: HashMap<String, BookSummary> = HashMap::new();
+    let mut warn_close: i32 = 0;
+    let mut published: i32 = 0;
+
+    // Book summary publish interval (5 minutes)
+    let mut book_summary_interval = tokio::time::interval(tokio::time::Duration::from_secs(300));
+    book_summary_interval.tick().await; // Skip first tick
 
     info!("[coordinator] started");
 
@@ -474,11 +482,34 @@ async fn run_coordinator(
                 break;
             }
 
+            // ── Publish book summary every 5 minutes ───────────
+            _ = book_summary_interval.tick() => {
+                for (symbol_key, summary) in latest_summaries.iter() {
+                    let output = Arc::new(ProviderOutput {
+                        event: MarketEvent::BookSnapshot(crate::provider::providertypes::BookSnapshot {
+                            exchange: crate::provider::providertypes::Exchange::Bybit,
+                            symbol: crate::provider::providertypes::Symbol::from(symbol_key.as_str()),
+                            ts: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                .as_millis() as u64,
+                            seq: 0,
+                            bids: vec![],
+                            asks: vec![],
+                        }),
+                        book: Some(summary.clone()),
+                        received_at: Instant::now(),
+                    });
+                    let _ = bus_tx.send(output);
+                }
+                debug!("[coordinator] published aggregated book summaries");
+            }
+
             // ── Process next event from any feed ─────────────────
             maybe_event = event_rx.recv() => {
                 let event = match maybe_event {
                     Some(e) => e,
-                    // All senders dropped → all feeds have exited.
+                    // All senders dropped → all feed tasks have exited.
                     None => {
                         info!("[coordinator] all feed tasks have exited — stopping");
                         break;
@@ -492,6 +523,11 @@ async fn run_coordinator(
                 let (symbol_key, book_summary) =
                     apply_event_to_book(&event, &mut books, &stats);
 
+                // Store latest summary for periodic publishing
+                if let Some(summary) = &book_summary {
+                    latest_summaries.insert(symbol_key.clone(), summary.clone());
+                }
+
                 // Log meaningful events at the right verbosity.
                 log_event(&event, &book_summary, &symbol_key);
 
@@ -504,18 +540,24 @@ async fn run_coordinator(
 
                 match bus_tx.send(output) {
                     Ok(receivers) => {
-                        debug!(
-                            "[coordinator/{}] published to {receivers} subscriber(s)",
+                        published = published + 1;
+                        if (published < 2) {
+                            debug!(
+                            "[coordinator/{}] has started publishing to {receivers} subscriber(s)",
                             symbol_key
                         );
+                            }
                         if let Ok(mut s) = stats.lock() {
                             s.events_published += 1;
                         }
                     }
                     Err(_) => {
+                        warn_close += 1;
                         // All receivers have been dropped.  The engine
                         // and executor are gone — nothing to publish to.
+                        if warn_close <= 5 {
                         warn!("[coordinator] no active subscribers on bus — consider calling shutdown()");
+                            }
                     }
                 }
             }

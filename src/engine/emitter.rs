@@ -206,7 +206,7 @@ impl Default for EmitterConfig {
             num_windows: 6,
             thin_notional: DEFAULT_THIN_NOTIONAL,
             wall_imbalance_multiplier: DEFAULT_WALL_IMBALANCE_MULTIPLIER,
-            stop_loss_pct: 0.05,
+            stop_loss_pct: 0.01,
             take_profit_pct: 0.5,
             exit_imbalance_threshold: DEFAULT_EXIT_IMBALANCE_THRESHOLD,
             symbol: Symbol::from("SOLUSDT"),
@@ -434,9 +434,15 @@ impl SignalEmitter {
         state: &ParsedState,
         parser_config: &ParserConfig,
     ) -> Option<StrategySignal> {
-        // Don't emit entries while book is stale (reconnecting)
+        // Don't emit entries while book is stale (reconnecting) or during reconnect warmup
         if state.is_stale {
             debug!("[emitter] skipping entry - book is stale");
+            return None;
+        }
+
+        // Don't emit entries during reconnect warmup (windows refilling)
+        if state.reconnect_warmup_until.is_some() && state.is_in_reconnect_warmup() {
+            debug!("[emitter] skipping entry - reconnect warmup");
             return None;
         }
 
@@ -483,6 +489,20 @@ impl SignalEmitter {
                 self.consolidation_started_at = None;
             }
         }
+
+        // Log all window imbalances for debugging
+        let mut window_imbalances = Vec::new();
+        for (&duration, stats) in &state.windows {
+            let imbalance_str = if stats.total_count >= parser_config.min_trades
+                && stats.total_qty >= parser_config.min_window_qty
+            {
+                format!("{:.2}", stats.net_imbalance)
+            } else {
+                "-".to_string()
+            };
+            window_imbalances.push(format!("{}s:{}", duration, imbalance_str));
+        }
+        debug!("[emitter] windows: {}", window_imbalances.join(" | "));
 
         let dominant_side = match state.primary_signal {
             Some(s) => s,
@@ -630,22 +650,11 @@ impl SignalEmitter {
             None => return None,
         };
 
-        // If book goes stale while in position, exit to be safe
+        // If book goes stale while in position, wait for reconnect instead of forcing exit
+        // This prevents exits due to misleading empty windows on reconnect
         if state.is_stale {
-            warn!("[emitter] book went stale while in position - forcing exit");
-            return Some(StrategySignal {
-                signal_type: SignalType::Exit,
-                side: position.side.opposite(),
-                quantity: position.quantity,
-                entry_price: None,
-                stop_loss: None,
-                take_profit: None,
-                confidence: 1.0,
-                reason: "BookStale".to_string(),
-                trigger_window_secs: 0,
-                trigger_imbalance: 0.0,
-                passive_book_qty: 0.0,
-            });
+            debug!("[emitter] book is stale - waiting for reconnect, not forcing exit");
+            return None;
         }
 
         let held_secs = position.opened_at.elapsed().as_secs() as usize;
@@ -673,6 +682,23 @@ impl SignalEmitter {
             return self.emit_exit(state, ExitReason::StopLoss);
         }
 
+        // Log all window imbalances during trade
+        let mut window_imbalances = Vec::new();
+        for (&duration, stats) in &state.windows {
+            let imbalance_str = if stats.total_count >= parser_config.min_trades
+                && stats.total_qty >= parser_config.min_window_qty
+            {
+                format!("{:.2}", stats.net_imbalance)
+            } else {
+                "-".to_string()
+            };
+            window_imbalances.push(format!("{}s:{}", duration, imbalance_str));
+        }
+        debug!(
+            "[emitter] in-trade windows: {}",
+            window_imbalances.join(" | ")
+        );
+
         // Break-even check: must be profitable after fees
         let (unrealised_pnl, estimated_exit_fee) = match book.mid_price {
             Some(mid) => {
@@ -692,7 +718,7 @@ impl SignalEmitter {
             return None;
         }
 
-        // Check wall ratio: opposing wall must be 1.5x larger than our wall
+        // Check wall ratio: opposing wall must be 1.2x larger than our wall
         let wall_ratio_ok = if let Some(book) = state.book.as_ref() {
             let (our_wall, opposing_wall) = match position.side {
                 Side::Buy => (book.mid_bid_notional, book.mid_ask_notional),
@@ -705,7 +731,7 @@ impl SignalEmitter {
                     "[emitter] exit check: wall_ratio={:.2}x (opposing={:.0}, our={:.0})",
                     ratio, opposing_wall, our_wall
                 );
-                ratio > 0.9
+                ratio > 1.2
             } else {
                 false
             }
@@ -713,44 +739,29 @@ impl SignalEmitter {
             false
         };
 
-        // Check flow imbalance: 4+ windows with strong opposing dominance
-        let opposing_strong_windows: Vec<&WindowStats> = state
-            .windows
-            .values()
-            .filter(|w| {
-                w.dominant_side == Some(position.side.opposite())
-                    && w.net_imbalance.abs() > self.config.exit_imbalance_threshold
-                    && w.total_count >= parser_config.min_trades
-                    && w.total_qty >= parser_config.min_window_qty
-            })
-            .collect();
+        // Check primary (longest) window for opposing dominance
+        let primary_window = state.windows.values().max_by_key(|w| w.duration_secs);
 
-        let opposing_count = opposing_strong_windows.len();
+        if let Some(primary) = primary_window {
+            let opposing_side = position.side.opposite();
+            let is_opposing_dominant = primary.dominant_side == Some(opposing_side)
+                && primary.net_imbalance.abs() > self.config.exit_imbalance_threshold
+                && primary.total_count >= parser_config.min_trades
+                && primary.total_qty >= parser_config.min_window_qty;
 
-        // Exit only if BOTH conditions are true
-        if wall_ratio_ok && opposing_count >= 6 {
-            let strongest = opposing_strong_windows.iter().max_by(|a, b| {
-                a.net_imbalance
-                    .abs()
-                    .partial_cmp(&b.net_imbalance.abs())
-                    .unwrap()
-            });
-            debug!(
-                "[emitter] exit: wall_ratio > 0.9x AND {} windows with strong opposing {}",
-                opposing_count,
-                position.side.opposite().debug_name(),
-            );
-            return self.emit_exit(state, ExitReason::OpposingSide);
-        } else if opposing_count > 0 {
-            debug!(
-                "[emitter] exit check: need wall_ratio > 0.9x AND 6+ opposing windows (have {} windows, wall_ratio_ok={})",
-                opposing_count, wall_ratio_ok
-            );
-        } else if wall_ratio_ok {
-            debug!(
-                "[emitter] exit check: wall_ratio > 0.9x but only {} opposing windows (need 6+)",
-                opposing_count
-            );
+            if wall_ratio_ok && is_opposing_dominant {
+                debug!(
+                    "[emitter] exit: wall_ratio > 1.2x AND primary {}s window has strong opposing {}",
+                    primary.duration_secs,
+                    opposing_side.debug_name()
+                );
+                return self.emit_exit(state, ExitReason::OpposingSide);
+            } else if is_opposing_dominant {
+                debug!(
+                    "[emitter] exit check: primary {}s window opposing but wall_ratio_ok={}",
+                    primary.duration_secs, wall_ratio_ok
+                );
+            }
         }
 
         None
