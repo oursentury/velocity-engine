@@ -284,7 +284,7 @@ BYBIT_API_URL = "https://api.bybit.com"
 # Override with environment variable: export SYMBOL=FARTCOINUSDT
 import os
 
-SYMBOL = os.environ.get("SYMBOL", "TACUSDT")
+SYMBOL = os.environ.get("SYMBOL", "EULUSDT")
 INTERVAL = "15"  # 15min candles for granular data
 VOLATILITY_THRESHOLD_PCT = 1.5  # 1.5% range = high volatility
 LOOKAHEAD_HOURS = 1  # Predict next 1 hour instead of 2

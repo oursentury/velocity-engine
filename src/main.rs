@@ -720,7 +720,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(false);
 
     let symbol = std::env::var("SYMBOL").unwrap_or_else(|_| "SOLUSDT".to_string());
-    let log_dir = std::env::var("LOG_DIR").unwrap_or_else(|_| "outputs".to_string());
+    let log_dir = std::env::var("LOG_DIR")
+        .map(|d| format!("{}/{}", d, symbol.to_lowercase()))
+        .unwrap_or_else(|_| format!("outputs/{}", symbol.to_lowercase()));
 
     info!(
         "A.V.E. starting | symbol={} testnet={} log_dir={}",
@@ -757,13 +759,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         exchange: Exchange::Bybit,
     };
 
+    let entry_size_ratio = std::env::var("ENTRY_SIZE_RATIO")
+        .unwrap_or_else(|_| "0.25".to_string())
+        .parse::<f64>()
+        .unwrap_or(0.25);
+
+    let fixed_notional_size = std::env::var("NOTIONAL_SIZE")
+        .unwrap_or_else(|_| "0".to_string())
+        .parse::<f64>()
+        .unwrap_or(0.0);
+
+    let stop_loss_ticks: u32 = std::env::var("SL_TICKS")
+        .unwrap_or_else(|_| "0".to_string())
+        .parse::<u32>()
+        .unwrap_or(0);
+
+    let tick_size: f64 = std::env::var("TICK_SIZE")
+        .unwrap_or_else(|_| "0.00001".to_string())
+        .parse::<f64>()
+        .unwrap_or(0.00001);
+
+    info!(
+        "[main] SL config: ticks={} tick_size={} stop_loss_pct={} (symbol={})",
+        stop_loss_ticks, tick_size, exec_config.risk.stop_loss_pct, symbol
+    );
+
     let emitter_config = EmitterConfig {
         liquidity_levels: DEFAULT_LIQUIDITY_LEVELS,
         primary_window_secs: DEFAULT_PRIMARY_WINDOW_SECS,
         exit_window_secs: DEFAULT_EXIT_WINDOW_SECS,
         book_thin_threshold: DEFAULT_BOOK_THIN_THRESHOLD,
         book_thick_threshold: DEFAULT_BOOK_THICK_THRESHOLD,
-        entry_size_ratio: 0.25,
+        entry_size_ratio,
         min_notional: 10.0,
         warmup_trades: DEFAULT_WARMUP_TRADES,
         warmup_seconds: DEFAULT_WARMUP_SECONDS,
@@ -778,11 +805,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         thin_notional: DEFAULT_THIN_NOTIONAL,
         wall_imbalance_multiplier: DEFAULT_WALL_IMBALANCE_MULTIPLIER,
         stop_loss_pct: exec_config.risk.stop_loss_pct,
+        stop_loss_ticks,
+        tick_size,
         take_profit_pct: 0.015,
         hard_tp_pct: DEFAULT_HARD_TP_PCT,
+        trailing_activation_pct: 0.005, // 0.5% profit before trailing activates
+        trailing_distance_pct: 0.003,  // 0.3% trailing distance
         exit_imbalance_threshold: 0.75,
         symbol: Symbol::from(symbol.as_str()),
         exchange: Exchange::Bybit,
+        fixed_notional_size,
     };
 
     let mut parser = FlowParser::new(parser_config);

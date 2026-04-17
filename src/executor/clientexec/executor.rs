@@ -52,7 +52,12 @@ pub struct ExecutorConfig {
     pub log_dir: String,
     pub max_order_qty: Qty,
     pub default_qty: Qty,
+    pub min_qty: Qty,
     pub sync_interval_secs: u64,
+    pub stop_loss_ticks: u32,
+    pub tick_size: f64,
+    pub take_profit_pct: f64,
+    pub price_scale: u32, // Bybit price scale (10^decimal_places). E.g., 1000000 for 6 decimals
 }
 
 impl ExecutorConfig {
@@ -63,12 +68,44 @@ impl ExecutorConfig {
             .eq_ignore_ascii_case("true");
 
         let symbol = std::env::var("SYMBOL").unwrap_or_else(|_| "SOLUSDT".to_string());
-        let log_dir = std::env::var("LOG_DIR").unwrap_or_else(|_| "outputs".to_string());
+        let log_dir = std::env::var("LOG_DIR")
+            .map(|d| format!("{}/{}", d, symbol.to_lowercase()))
+            .unwrap_or_else(|_| format!("outputs/{}", symbol.to_lowercase()));
 
         let stop_loss_pct = std::env::var("STOP_LOSS_PCT")
             .unwrap_or_else(|_| "0.01".to_string())
             .parse::<f64>()
             .unwrap_or(0.01);
+
+        let min_qty = std::env::var("MIN_QTY")
+            .unwrap_or_else(|_| "0.01".to_string())
+            .parse::<f64>()
+            .unwrap_or(0.01);
+
+        let max_open_positions = std::env::var("MAX_OPEN_POSITIONS")
+            .unwrap_or_else(|_| "3".to_string())
+            .parse::<usize>()
+            .unwrap_or(3);
+
+        let stop_loss_ticks: u32 = std::env::var("SL_TICKS")
+            .unwrap_or_else(|_| "0".to_string())
+            .parse::<u32>()
+            .unwrap_or(0);
+
+        let tick_size: f64 = std::env::var("TICK_SIZE")
+            .unwrap_or_else(|_| "0.00001".to_string())
+            .parse::<f64>()
+            .unwrap_or(0.00001);
+
+        let take_profit_pct: f64 = std::env::var("TAKE_PROFIT_PCT")
+            .unwrap_or_else(|_| "0.015".to_string())
+            .parse::<f64>()
+            .unwrap_or(0.015);
+
+        let price_scale: u32 = std::env::var("PRICE_SCALE")
+            .unwrap_or_else(|_| "1000000".to_string())
+            .parse::<u32>()
+            .unwrap_or(1000000);
 
         let (api_key, api_secret) = if testnet {
             (
@@ -90,12 +127,18 @@ impl ExecutorConfig {
             api_secret,
             risk: RiskConfig {
                 stop_loss_pct,
+                max_open_positions,
                 ..RiskConfig::default()
             },
             log_dir,
-            max_order_qty: 1.0,
+            max_order_qty: 10000.0,
             default_qty: 0.01,
+            min_qty,
             sync_interval_secs: 5,
+            stop_loss_ticks,
+            tick_size,
+            take_profit_pct,
+            price_scale,
         }
     }
 }
@@ -375,9 +418,13 @@ impl Executor {
                 {
                     let mut pos_guard = positions.lock().await;
                     if !has_position && pos_guard.current().is_some() {
-                        warn!(
-                            "[executor] externally closed position detected — clearing internal state"
-                        );
+                        if let Some(pos) = pos_guard.current.as_ref() {
+                            let held_secs = pos.opened_at.elapsed().as_secs();
+                            warn!(
+                                "[executor] externally closed position detected — clearing internal state | held={}s entry={:.6} side={:?}",
+                                held_secs, pos.entry_price, pos.side
+                            );
+                        }
                         pos_guard.clear_position();
                         let _ = sync_event_tx.send(SyncEvent::PositionClosed);
                     }
@@ -612,36 +659,47 @@ impl Executor {
         }
         drop(risk_guard);
 
-        let qty = signal.quantity.min(self.config.max_order_qty);
+        let qty = signal.quantity.max(self.config.min_qty).min(self.config.max_order_qty);
         if qty <= 0.0 {
             self.entry_in_progress.store(false, std::sync::atomic::Ordering::SeqCst);
             return Err(ExecutorError::InvalidQuantity(qty));
         }
 
+        let notional = qty * signal.entry_price.unwrap_or(0.0);
+        if notional < 5.0 {
+            let needed = (5.0 / signal.entry_price.unwrap_or(1.0)).ceil();
+            self.entry_in_progress.store(false, std::sync::atomic::Ordering::SeqCst);
+            return Err(ExecutorError::InvalidQuantity(needed));
+        }
+
         // Drop positions lock before making HTTP call
         drop(positions_guard);
 
-        // Create order with stop loss and take profit if provided
-        let mut order = Order::new_market(self.config.symbol.clone(), signal.side.into(), qty);
-        if let Some(sl_price) = signal.stop_loss {
-            order = order.with_stop_loss(sl_price);
-        }
-        if let Some(tp_price) = signal.take_profit {
-            order = order.with_take_profit(tp_price);
-        }
+        // Create market order
+        let order = Order::new_market(self.config.symbol.clone(), signal.side.into(), qty);
+        
+        // Compute SL/TP prices using the estimated entry price from signal
+        // These will be replaced by actual SL/TP after fill
+        let estimated_sl = signal.stop_loss;
+        let estimated_tp = signal.take_profit;
+        
         info!(
-            "[executor] submitting entry order | id={} side={:?} qty={} stop_loss={:.2} take_profit={:.2}",
+            "[executor] submitting entry order | id={} side={:?} qty={} estimated_sl={:.6} estimated_tp={:.6}",
             order.client_order_id, 
             order.side, 
             order.qty,
-            signal.stop_loss.unwrap_or(0.0),
-            signal.take_profit.unwrap_or(0.0)
+            estimated_sl.unwrap_or(0.0),
+            estimated_tp.unwrap_or(0.0)
         );
 
         let res = match self.place_order_with_retry(&order, 3).await {
             Ok(filled) => {
                 self.record_fill(&filled, signal, None, None, None, order.client_order_id.clone(), None, None)
                     .await;
+                
+                // Send SL/TP orders with actual fill price
+                self.send_protection_orders(filled.price, signal.side, qty, estimated_sl, estimated_tp).await;
+                
                 Ok(())
             }
             Err(e) => {
@@ -652,6 +710,39 @@ impl Executor {
 
         self.entry_in_progress.store(false, std::sync::atomic::Ordering::SeqCst);
         res
+    }
+
+    async fn send_protection_orders(
+        &self,
+        entry_price: Price,
+        side: Side,
+        _qty: Qty,
+        _estimated_sl: Option<Price>,
+        _estimated_tp: Option<Price>,
+    ) {
+        // Compute stop loss distance from entry price
+        let sl_distance = if self.config.stop_loss_ticks > 0 && self.config.tick_size > 0.0 {
+            (self.config.stop_loss_ticks as f64) * self.config.tick_size
+        } else {
+            entry_price * self.config.risk.stop_loss_pct
+        };
+
+        // Trigger price is the entry price - this is where trailing activates
+        let trigger_price = entry_price;
+
+        info!(
+            "[executor] setting trailing stop | entry={:.6} side={:?} ticks={} tick_size={} distance={:.6}",
+            entry_price, side, self.config.stop_loss_ticks, self.config.tick_size, sl_distance
+        );
+
+        // Use Bybit native trailing stop
+        let order_side: OrderSide = side.into();
+        if let Err(e) = self.client
+            .set_trailing_stop(&self.config.symbol, order_side, trigger_price, sl_distance)
+            .await
+        {
+            warn!("[executor] trailing stop failed: {e}");
+        }
     }
 
     async fn execute_exit(&self, signal: &StrategySignal) -> Result<(), ExecutorError> {

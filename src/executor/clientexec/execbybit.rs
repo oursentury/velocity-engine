@@ -455,14 +455,11 @@ impl BybitClient {
                                     .and_then(|v| v.as_str())
                                     .and_then(|v| v.parse().ok())
                                     .unwrap_or(0.0);
-                                let f: f64 = exec
-                                    .get("execFee")
-                                    .and_then(|v| v.as_str())
-                                    .and_then(|v| v.parse().ok())
-                                    .unwrap_or(0.0);
                                 total_qty += q;
                                 total_val += q * p;
-                                total_fee += f;
+                                // Always calculate fee consistently at 0.06% (Bybit taker fee)
+                                // Ignore execFee from exchange as it can be inconsistent
+                                total_fee += q * p * 0.0006;
                             }
 
                             let avg_price = if total_qty > 0.0 {
@@ -679,6 +676,100 @@ impl BybitClient {
             .unwrap_or(0.0)
     }
 
+    /// Set trailing stop on an existing position via `/v5/position/trading-stop`.
+    ///
+    /// ## Bybit Trailing Stop Parameters
+    ///
+    /// - `tpslMode`: "Full" for entire position
+    /// - `trailingStop`: distance from the active price (in quote currency, e.g., USDT)
+    /// - `triggerDirection`: 1 = price rises to trigger, 2 = price falls to trigger
+    ///
+    /// The trailing stop works as follows:
+    /// 1. When price reaches `triggerPrice` in the favorable direction, trailing activates
+    /// 2. The stop price is set `trailingStop` units away from the best price
+    /// 3. As price improves, the stop price follows (trailing)
+    /// 4. If price reverses by `trailingStop`, the position is closed
+    pub async fn set_trailing_stop(
+        &self,
+        symbol: &Symbol,
+        side: OrderSide,
+        trigger_price: f64,
+        trailing_distance: f64,
+    ) -> Result<(), ExecutorError> {
+        if !self.has_credentials() {
+            debug!("[bybit] trailing stop skipped (demo mode)");
+            return Ok(());
+        }
+
+        let trigger_direction = match side {
+            OrderSide::Buy => 2, // Price falling triggers for long
+            OrderSide::Sell => 1, // Price rising triggers for short
+        };
+
+        let body = serde_json::json!({
+            "category": "linear",
+            "symbol": symbol.as_str(),
+            "tpslMode": "Full",
+            "trailingStop": trailing_distance.to_string(),
+            "triggerPrice": trigger_price.to_string(),
+            "triggerDirection": trigger_direction,
+        });
+
+        let body_str = serde_json::to_string(&body)
+            .map_err(|e| ExecutorError::ExchangeError(format!("JSON serialise: {e}")))?;
+
+        let (ts, signature) = self.make_signature(&body_str);
+
+        debug!(
+            "[bybit] POST /v5/position/trading-stop | ts={ts} rw={RECV_WINDOW} body={body_str}"
+        );
+
+        let resp = self
+            .http
+            .post(format!("{}/v5/position/trading-stop", self.base_url))
+            .header("Content-Type", "application/json")
+            .header("X-BAPI-API-KEY", &self.api_key)
+            .header("X-BAPI-SIGN", &signature)
+            .header("X-BAPI-TIMESTAMP", ts.to_string())
+            .header("X-BAPI-RECV-WINDOW", RECV_WINDOW.to_string())
+            .body(body_str)
+            .send()
+            .await
+            .map_err(|e| ExecutorError::ExchangeError(format!("HTTP error: {e}")))?;
+
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| ExecutorError::ExchangeError(format!("Read error: {e}")))?;
+
+        debug!("[bybit] trailing stop response: {}", &text[..text.len().min(500)]);
+
+        let json: Value = serde_json::from_str(&text)
+            .map_err(|e| ExecutorError::ExchangeError(format!("JSON parse: {e} | {text}")))?;
+
+        let ret_code = json.get("retCode").and_then(|v| v.as_i64()).unwrap_or(-1);
+
+        if ret_code != 0 {
+            let msg = json
+                .get("retMsg")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            return Err(ExecutorError::ExchangeError(format!(
+                "Bybit trailing stop error {ret_code}: {msg}"
+            )));
+        }
+
+        info!(
+            "[bybit] trailing stop set | {} side={:?} trigger={} trail_dist={}",
+            symbol.as_str(),
+            side,
+            trigger_price,
+            trailing_distance
+        );
+
+        Ok(())
+    }
+
     // ── Simulated fill (demo / signal-only mode) ─────────────────
 
     /// Simulate a fill locally without sending any request to Bybit.
@@ -713,8 +804,8 @@ impl BybitClient {
             }
         };
 
-        // Simulated taker fee: 0.055% (Bybit default for USDT perpetuals).
-        let fee = ref_price * order.qty * 0.00055;
+        // Simulated taker fee: 0.06% (Bybit default for USDT perpetuals).
+        let fee = ref_price * order.qty * 0.0006;
 
         Ok(FillEvent {
             exchange_order_id: format!("sim_{}", order.client_order_id),

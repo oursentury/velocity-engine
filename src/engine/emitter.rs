@@ -59,7 +59,7 @@
 use crate::engine::parser::{ParsedState, ParserConfig, WindowStats};
 use crate::engine::types::{ExitReason, SignalType, StrategySignal};
 use crate::provider::providertypes::{Price, Qty, Side, Symbol};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 /// Default number of book levels to inspect for liquidity thinness.
 pub const DEFAULT_LIQUIDITY_LEVELS: usize = 5;
@@ -89,10 +89,10 @@ pub const DEFAULT_THIN_NOTIONAL: f64 = 20000.0;
 pub const DEFAULT_EXIT_IMBALANCE_THRESHOLD: f64 = 0.75;
 
 /// Hard take profit as a fraction of entry price. E.g. 0.01 = 1% TP.
-pub const DEFAULT_HARD_TP_PCT: f64 = 0.01;
+pub const DEFAULT_HARD_TP_PCT: f64 = 0.015;
 
 /// Min multiplier: our side mid-book notional must be this much larger than opposing side. Default: 1.2.
-pub const DEFAULT_WALL_IMBALANCE_MULTIPLIER: f64 = 0.8;
+pub const DEFAULT_WALL_IMBALANCE_MULTIPLIER: f64 = 1.2;
 
 /// Minimum notional value (quote) to consider trading.
 ///
@@ -162,6 +162,10 @@ pub struct EmitterConfig {
     /// Min window quantity (base). Default: 0.001.
     pub min_window_qty: f64,
 
+    /// Fixed notional size in USDT. If set, entry qty = notional / price.
+    /// Default: 0 (disabled, use entry_size_ratio instead).
+    pub fixed_notional_size: f64,
+
     /// Number of configured windows for confidence scoring. Default: 6.
     pub num_windows: usize,
 
@@ -174,11 +178,23 @@ pub struct EmitterConfig {
     /// Stop loss as a fraction of entry price.  E.g. 0.02 = exit if price moves 2% against position.
     pub stop_loss_pct: f64,
 
+    /// Fixed stop loss in ticks (takes precedence if > 0). E.g. 50 ticks.
+    pub stop_loss_ticks: u32,
+
+    /// Tick size for the symbol (price precision). Used with stop_loss_ticks.
+    pub tick_size: f64,
+
     /// Take profit as a fraction of entry price. E.g. 0.015 = 1.5% profit target.
     pub take_profit_pct: f64,
 
     /// Hard take profit as a fraction of entry price. E.g. 0.01 = 1% TP.
     pub hard_tp_pct: f64,
+
+    /// Trailing stop activation threshold (% profit before trailing starts). Default: 0.005 (0.5%)
+    pub trailing_activation_pct: f64,
+
+    /// Trailing stop distance (% from best price). Default: 0.003 (0.3%)
+    pub trailing_distance_pct: f64,
 
     /// Min opposing imbalance to trigger exit [0.0, 1.0]. Default: 0.75.
     pub exit_imbalance_threshold: f64,
@@ -213,11 +229,16 @@ impl Default for EmitterConfig {
             thin_notional: DEFAULT_THIN_NOTIONAL,
             wall_imbalance_multiplier: DEFAULT_WALL_IMBALANCE_MULTIPLIER,
             stop_loss_pct: 0.01,    // 1%
+            stop_loss_ticks: 0,     // 0 = use percentage
+            tick_size: 0.00001,     // default for most symbols
             take_profit_pct: 0.015, // 1.5% (matches volatility threshold)
             hard_tp_pct: DEFAULT_HARD_TP_PCT,
+            trailing_activation_pct: 0.005, // 0.5% profit before trailing activates
+            trailing_distance_pct: 0.003,   // 0.3% trailing distance
             exit_imbalance_threshold: DEFAULT_EXIT_IMBALANCE_THRESHOLD,
             symbol: Symbol::from("SOLUSDT"),
             exchange: crate::provider::providertypes::Exchange::Bybit,
+            fixed_notional_size: 0.0,
         }
     }
 }
@@ -587,9 +608,17 @@ impl SignalEmitter {
             stats.total_qty
         );
 
-        let suggested_qty = self.config.book_thin_threshold * self.config.entry_size_ratio;
-
         let entry_price = book.mid_price;
+
+        let suggested_qty = if self.config.fixed_notional_size > 0.0 {
+            if let Some(price) = entry_price {
+                (self.config.fixed_notional_size / price).ceil()
+            } else {
+                self.config.book_thin_threshold * self.config.entry_size_ratio
+            }
+        } else {
+            self.config.book_thin_threshold * self.config.entry_size_ratio
+        };
 
         let confidence = self.compute_confidence(
             state,
@@ -671,14 +700,29 @@ impl SignalEmitter {
 
         let book = state.book.as_ref()?;
 
-        // Stop loss check
+        // Stop loss check (tick-based if configured, otherwise percentage)
         let stop_loss_triggered = {
-            let mid = book.mid_price?;
-            let sl_distance = position.entry_price * self.config.stop_loss_pct;
-            let sl_price = match position.side {
-                Side::Buy => position.entry_price - sl_distance,
-                Side::Sell => position.entry_price + sl_distance,
+            let mid = match book.mid_price {
+                Some(m) => m,
+                None => return None,
             };
+            let sl_price = if self.config.stop_loss_ticks > 0 && self.config.tick_size > 0.0 {
+                let sl_distance = (self.config.stop_loss_ticks as f64) * self.config.tick_size;
+                match position.side {
+                    Side::Buy => position.entry_price - sl_distance,
+                    Side::Sell => position.entry_price + sl_distance,
+                }
+            } else {
+                let sl_distance = position.entry_price * self.config.stop_loss_pct;
+                match position.side {
+                    Side::Buy => position.entry_price - sl_distance,
+                    Side::Sell => position.entry_price + sl_distance,
+                }
+            };
+            debug!(
+                "[emitter] SL check: mid={:.6} sl={:.6} ({:?})",
+                mid, sl_price, position.side
+            );
             match position.side {
                 Side::Buy => mid <= sl_price,
                 Side::Sell => mid >= sl_price,
@@ -725,74 +769,8 @@ impl SignalEmitter {
             return None;
         }
 
-        // HARD TP: Check if price has reached take profit target
-        if let Some(mid) = book.mid_price {
-            let tp_target = match position.side {
-                Side::Buy => position.entry_price * (1.0 + self.config.hard_tp_pct),
-                Side::Sell => position.entry_price * (1.0 - self.config.hard_tp_pct),
-            };
-
-            let tp_reached = match position.side {
-                Side::Buy => mid >= tp_target,
-                Side::Sell => mid <= tp_target,
-            };
-
-            if tp_reached {
-                debug!(
-                    "[emitter] exit: HARD TP reached at {:.2} (target: {:.2})",
-                    mid, tp_target
-                );
-                return self.emit_exit(state, ExitReason::TakeProfit);
-            }
-        }
-
-        // Check 90s window for opposing dominance (the "canary" window)
-        let window_90s = state.windows.get(&190);
-
-        // Check wall deterioration: opposing wall growing larger than our wall
-        let wall_deteriorated = if let Some(book) = state.book.as_ref() {
-            let (our_wall, opposing_wall) = match position.side {
-                Side::Buy => (book.mid_bid_notional, book.mid_ask_notional),
-                Side::Sell => (book.mid_ask_notional, book.mid_bid_notional),
-            };
-            if opposing_wall > 0.0 && our_wall > 0.0 {
-                let ratio = our_wall / opposing_wall;
-                debug!(
-                    "[emitter] exit check: wall_ratio={:.2}x (our={:.0}, opposing={:.0})",
-                    ratio, our_wall, opposing_wall
-                );
-                ratio < 1.0 // Opposing wall is bigger than ours
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-
-        // Check 90s window for opposing flip
-        let opposing_90s = if let Some(w) = window_90s {
-            w.dominant_side == Some(position.side.opposite())
-                && w.net_imbalance.abs() > 0.7
-                && w.total_count >= parser_config.min_trades
-                && w.total_qty >= parser_config.min_window_qty
-        } else {
-            false
-        };
-
-        // Exit if 90s window flips AND wall has deteriorated
-        // This catches reversals early: momentum shift + liquidity shift
-        if opposing_90s && wall_deteriorated {
-            debug!("[emitter] exit: 90s window flipped AND wall deteriorated");
-            return self.emit_exit(state, ExitReason::OpposingSide);
-        } else if opposing_90s {
-            debug!(
-                "[emitter] exit check: 90s window opposing but wall OK (wall_deteriorated={})",
-                wall_deteriorated
-            );
-        } else if wall_deteriorated {
-            debug!("[emitter] exit check: wall deteriorated but 90s window not opposing");
-        }
-
+        // Trailing stop is handled by Bybit's native trailing stop API
+        // The emitter only handles fixed stop loss exits
         None
     }
 
@@ -859,11 +837,32 @@ impl SignalEmitter {
 
     fn compute_stop_loss(&self, entry_price: Option<Price>, side: Side) -> Option<Price> {
         let ep = entry_price?;
-        let sl_distance = ep * self.config.stop_loss_pct;
-        match side {
-            Side::Buy => Some(ep - sl_distance),
-            Side::Sell => Some(ep + sl_distance),
-        }
+        let (sl_price, method) = if self.config.stop_loss_ticks > 0 && self.config.tick_size > 0.0 {
+            let sl_distance = (self.config.stop_loss_ticks as f64) * self.config.tick_size;
+            let price = match side {
+                Side::Buy => ep - sl_distance,
+                Side::Sell => ep + sl_distance,
+            };
+            (
+                price,
+                format!(
+                    "ticks={}*{}={:.6}",
+                    self.config.stop_loss_ticks, self.config.tick_size, sl_distance
+                ),
+            )
+        } else {
+            let sl_distance = ep * self.config.stop_loss_pct;
+            let price = match side {
+                Side::Buy => ep - sl_distance,
+                Side::Sell => ep + sl_distance,
+            };
+            (price, format!("pct={}%", self.config.stop_loss_pct * 100.0))
+        };
+        debug!(
+            "[emitter] compute_stop_loss: entry={:.6} {:?} {} -> sl={:.6}",
+            ep, side, method, sl_price
+        );
+        Some(sl_price)
     }
 
     fn compute_take_profit(&self, entry_price: Option<Price>, side: Side) -> Option<Price> {
